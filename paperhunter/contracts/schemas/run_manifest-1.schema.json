@@ -1,0 +1,361 @@
+{
+  "$defs": {
+    "JsonValue": {},
+    "RunCalls": {
+      "additionalProperties": false,
+      "description": "Righe di ``calls.jsonl`` del run: tutte e quelle senza costo (spesa = limite inferiore).",
+      "properties": {
+        "rows": {
+          "description": "Righe lette",
+          "minimum": 0,
+          "title": "Rows",
+          "type": "integer"
+        },
+        "without_cost": {
+          "description": "Righe con costo null o non valido",
+          "minimum": 0,
+          "title": "Without Cost",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "rows",
+        "without_cost"
+      ],
+      "title": "RunCalls",
+      "type": "object"
+    },
+    "RunGit": {
+      "additionalProperties": false,
+      "description": "Commit e stato del working tree a un avvio; null = sconosciuto (git assente o in errore).",
+      "properties": {
+        "commit": {
+          "anyOf": [
+            {
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Commit intero, o null se sconosciuto",
+          "title": "Commit"
+        },
+        "dirty": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Modifiche non committate, file non tracciati compresi; null se ignoto",
+          "title": "Dirty"
+        }
+      },
+      "required": [
+        "commit",
+        "dirty"
+      ],
+      "title": "RunGit",
+      "type": "object"
+    },
+    "RunModelEntry": {
+      "additionalProperties": false,
+      "description": "Modello usato nel run per ruolo o tier, dalle risposte; ``mismatch`` = effettivo ≠ chiesto.\n\nAlmeno uno tra ``role`` e ``tier``; quelli assenti non compaiono nel dump, come in\n``call_log.models_entries``.",
+      "properties": {
+        "effective": {
+          "description": "Modello effettivo dalla risposta",
+          "minLength": 1,
+          "title": "Effective",
+          "type": "string"
+        },
+        "mismatch": {
+          "description": "Vero se il modello effettivo differisce dal chiesto",
+          "title": "Mismatch",
+          "type": "boolean"
+        },
+        "provider": {
+          "description": "Provider dalla risposta",
+          "minLength": 1,
+          "title": "Provider",
+          "type": "string"
+        },
+        "requested": {
+          "description": "Modello chiesto",
+          "minLength": 1,
+          "title": "Requested",
+          "type": "string"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9_]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Ruolo del chiamante",
+          "title": "Role"
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Tier della config",
+          "title": "Tier"
+        }
+      },
+      "required": [
+        "requested",
+        "effective",
+        "provider",
+        "mismatch"
+      ],
+      "title": "RunModelEntry",
+      "type": "object"
+    },
+    "RunStart": {
+      "additionalProperties": false,
+      "description": "Un avvio di un run (un processo della CLI).\n\n``ended_at`` ed ``exit_code`` sono entrambi null (avvio in corso o interrotto senza chiusura)\no entrambi valorizzati.",
+      "properties": {
+        "at": {
+          "description": "Inizio dell'avvio",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})$",
+          "title": "At",
+          "type": "string"
+        },
+        "command": {
+          "description": "Comando dell'avvio (argv)",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Command",
+          "type": "array"
+        },
+        "ended_at": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Fine dell'avvio, o null",
+          "title": "Ended At"
+        },
+        "exit_code": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Codice d'uscita, o null",
+          "title": "Exit Code"
+        },
+        "git": {
+          "$ref": "#/$defs/RunGit",
+          "description": "Commit e stato del working tree"
+        },
+        "inputs": {
+          "description": "Nome → sha256 dei file letti",
+          "patternProperties": {
+            "^[a-z][a-z0-9_]*$": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            }
+          },
+          "title": "Inputs",
+          "type": "object"
+        },
+        "overrides": {
+          "anyOf": [
+            {
+              "patternProperties": {
+                "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*$": {
+                  "$ref": "#/$defs/JsonValue"
+                }
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Chiave → valore effettivo dove la config effettiva differisce dal solo file (ambiente, .env, mutazioni della CLI); mai segreti. Null se il file da solo non è una config valida",
+          "title": "Overrides"
+        },
+        "services": {
+          "description": "Servizio esterno → versione (se ha risposto)",
+          "patternProperties": {
+            "^[a-z][a-z0-9_]*$": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$",
+              "type": "string"
+            }
+          },
+          "title": "Services",
+          "type": "object"
+        },
+        "version": {
+          "description": "Versione di paperhunter (paperhunter.__version__)",
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "command",
+        "version",
+        "git",
+        "overrides",
+        "inputs",
+        "services",
+        "ended_at",
+        "exit_code"
+      ],
+      "title": "RunStart",
+      "type": "object"
+    }
+  },
+  "$id": "paperhunter:run_manifest/1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Manifest del run della CLI (``output/runs/<run_id>/manifest.json``), ``run_manifest/1``.\n\nIn cima l'identità del run (``config_sha256``, ``settings_sha256``, ``prompts_sha256``: un\nnuovo avvio con lo stesso id e le stesse impronte si aggiunge a ``starts``) e i totali di\ntutto il run, letti da ``calls.jsonl``: ``models``, ``calls``, ``cost`` (limite inferiore se\n``calls.without_cost`` > 0). ``env_var_names``: unione degli avvii, solo nomi, mai i valori.\n\n``to_json()`` ha la forma del file: ``indent=2``, chiavi ordinate, Unicode letterale; il file\nscritto aggiunge un a capo finale.",
+  "properties": {
+    "calls": {
+      "$ref": "#/$defs/RunCalls",
+      "description": "Righe di calls.jsonl del run"
+    },
+    "config_sha256": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "sha256 dei byte del file di config, o null se il file non esiste",
+      "title": "Config Sha256"
+    },
+    "cost": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "minimum": 0,
+          "type": "number"
+        }
+      ],
+      "description": "Spesa nota del run in USD",
+      "title": "Cost"
+    },
+    "env_var_names": {
+      "description": "Nomi presenti nell'ambiente del processo tra quelli letti (campi di primo livello di Settings, TZ, PAPERHUNTER_*), mai i valori; un .env che Settings legge da sé senza che sia nell'ambiente non vi compare",
+      "items": {
+        "pattern": "^[A-Z_][A-Z0-9_]*$",
+        "type": "string"
+      },
+      "title": "Env Var Names",
+      "type": "array"
+    },
+    "models": {
+      "description": "Modelli effettivi per ruolo o tier, da tutto calls.jsonl del run",
+      "items": {
+        "$ref": "#/$defs/RunModelEntry"
+      },
+      "title": "Models",
+      "type": "array"
+    },
+    "parent_run_id": {
+      "anyOf": [
+        {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Run da cui deriva (stesso id chiesto, impronte diverse), o null",
+      "title": "Parent Run Id"
+    },
+    "prompts_sha256": {
+      "description": "Impronta dei file della cartella dei prompt con percorsi relativi (confrontabile tra macchine)",
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Prompts Sha256",
+      "type": "string"
+    },
+    "run_id": {
+      "description": "Run (nome della cartella)",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "title": "Run Id",
+      "type": "string"
+    },
+    "schema": {
+      "const": "run_manifest/1",
+      "default": "run_manifest/1",
+      "title": "Schema",
+      "type": "string"
+    },
+    "settings_sha256": {
+      "description": "sha256 della config effettiva all'avvio, segreti esclusi",
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Settings Sha256",
+      "type": "string"
+    },
+    "starts": {
+      "description": "Avvii del run, in ordine",
+      "items": {
+        "$ref": "#/$defs/RunStart"
+      },
+      "minItems": 1,
+      "title": "Starts",
+      "type": "array"
+    },
+    "timezone": {
+      "description": "Fuso orario del processo al primo avvio",
+      "minLength": 1,
+      "title": "Timezone",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "parent_run_id",
+    "config_sha256",
+    "settings_sha256",
+    "prompts_sha256",
+    "env_var_names",
+    "timezone",
+    "models",
+    "calls",
+    "cost",
+    "starts",
+    "schema"
+  ],
+  "title": "RunManifest",
+  "type": "object"
+}

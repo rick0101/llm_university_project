@@ -1,0 +1,110 @@
+{
+  "$defs": {
+    "Bm25Settings": {
+      "additionalProperties": false,
+      "description": "Le costanti con cui sono fatti i vettori sparsi.",
+      "properties": {
+        "b": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "B",
+          "type": "number"
+        },
+        "k1": {
+          "exclusiveMinimum": 0,
+          "title": "K1",
+          "type": "number"
+        },
+        "mean_terms": {
+          "description": "Lunghezza media, fissa, in termini",
+          "exclusiveMinimum": 0,
+          "title": "Mean Terms",
+          "type": "number"
+        }
+      },
+      "required": [
+        "k1",
+        "b",
+        "mean_terms"
+      ],
+      "title": "Bm25Settings",
+      "type": "object"
+    }
+  },
+  "$id": "paperhunter:index_manifest/1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Che cosa c'è in una collezione dell'indice, ``index_manifest/1``.\n\nLo scrive ``paperhunter index`` solo dopo aver riletto la collezione punto per punto: senza\nmanifest la collezione non si usa. Non dice né quando né in quale run: lo stesso contenuto dà\ngli stessi byte, e il loro SHA-256 è l'impronta dell'indice.",
+  "properties": {
+    "bm25": {
+      "$ref": "#/$defs/Bm25Settings"
+    },
+    "collection": {
+      "description": "Nome della collezione",
+      "minLength": 1,
+      "title": "Collection",
+      "type": "string"
+    },
+    "dimension": {
+      "description": "Dimensione dei vettori densi",
+      "minimum": 1,
+      "title": "Dimension",
+      "type": "integer"
+    },
+    "model": {
+      "description": "Modello dei vettori densi",
+      "minLength": 1,
+      "title": "Model",
+      "type": "string"
+    },
+    "payloads_sha256": {
+      "description": "SHA-256 di tutti i payload",
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Payloads Sha256",
+      "type": "string"
+    },
+    "points": {
+      "description": "Quanti punti ha ogni documento",
+      "minProperties": 1,
+      "patternProperties": {
+        "^[0-9a-f]{64}$": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "title": "Points",
+      "type": "object"
+    },
+    "sample": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Se l'indice è un campione, quanti documenti si sono chiesti",
+      "title": "Sample"
+    },
+    "schema": {
+      "const": "index_manifest/1",
+      "default": "index_manifest/1",
+      "title": "Schema",
+      "type": "string"
+    }
+  },
+  "required": [
+    "collection",
+    "model",
+    "dimension",
+    "bm25",
+    "points",
+    "payloads_sha256",
+    "schema"
+  ],
+  "title": "IndexManifest",
+  "type": "object"
+}

@@ -1,0 +1,181 @@
+{
+  "$defs": {
+    "ProvenanceRecord": {
+      "additionalProperties": false,
+      "description": "Una citazione del survey, e le parole della fonte che la sostengono. I nomi sono quelli che\nil lettore dell'harness conosce.",
+      "properties": {
+        "before": {
+          "description": "Che cosa dicono le frasi che continua, o l'intestazione della sua tabella",
+          "title": "Before",
+          "type": "string"
+        },
+        "citation_key": {
+          "description": "Chiave citata",
+          "pattern": "^[^\\s\\[\\];,]{1,128}$",
+          "title": "Citation Key",
+          "type": "string"
+        },
+        "claim_text": {
+          "description": "La parte che questa fonte deve sostenere, com'è nel survey",
+          "title": "Claim Text",
+          "type": "string"
+        },
+        "confidence": {
+          "description": "Confidenza dichiarata dal Critic",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidence",
+          "type": "number"
+        },
+        "evidence": {
+          "description": "Le frasi della fonte. Di un'opera che il corpus non ha, sono di altri paper che ne parlano",
+          "items": {
+            "$ref": "#/$defs/SourceSentence"
+          },
+          "minItems": 1,
+          "title": "Evidence",
+          "type": "array"
+        },
+        "reasoning": {
+          "description": "Motivo dato dal Critic",
+          "title": "Reasoning",
+          "type": "string"
+        },
+        "section_key": {
+          "description": "Sezione",
+          "pattern": "^[A-Za-z0-9_.:/-]{1,128}$",
+          "title": "Section Key",
+          "type": "string"
+        },
+        "sentence": {
+          "description": "La frase del survey, senza citazioni",
+          "title": "Sentence",
+          "type": "string"
+        },
+        "source_chunk_id": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{16}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Passaggio della prima frase",
+          "title": "Source Chunk Id"
+        },
+        "verification_status": {
+          "const": "SUPPORTED",
+          "description": "Esito: un survey finito non ne ha altri",
+          "title": "Verification Status",
+          "type": "string"
+        },
+        "work_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Opera della chiave; null = non più nota",
+          "title": "Work Id"
+        }
+      },
+      "required": [
+        "section_key",
+        "citation_key",
+        "sentence",
+        "before",
+        "claim_text",
+        "evidence",
+        "verification_status",
+        "confidence",
+        "reasoning"
+      ],
+      "title": "ProvenanceRecord",
+      "type": "object"
+    },
+    "SourceSentence": {
+      "additionalProperties": false,
+      "description": "Una frase della fonte, parola per parola.",
+      "properties": {
+        "doc_id": {
+          "description": "Documento in cui sta",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Doc Id",
+          "type": "string"
+        },
+        "sid": {
+          "description": "Frase nel documento",
+          "pattern": "^s[1-9][0-9]*$",
+          "title": "Sid",
+          "type": "string"
+        },
+        "text": {
+          "description": "Testo della frase",
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "doc_id",
+        "sid",
+        "text"
+      ],
+      "title": "SourceSentence",
+      "type": "object"
+    }
+  },
+  "$id": "paperhunter:provenance/3",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "``provenance/3``: da dove viene ogni citazione di un survey finito, com'era quando il Critic\nl'ha letta.",
+  "properties": {
+    "critic_model": {
+      "description": "Modello che ha giudicato",
+      "title": "Critic Model",
+      "type": "string"
+    },
+    "records": {
+      "description": "Una riga per citazione, in ordine",
+      "items": {
+        "$ref": "#/$defs/ProvenanceRecord"
+      },
+      "title": "Records",
+      "type": "array"
+    },
+    "run_id": {
+      "anyOf": [
+        {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Run; null = fuori da un run",
+      "title": "Run Id"
+    },
+    "schema": {
+      "const": "provenance/3",
+      "default": "provenance/3",
+      "title": "Schema",
+      "type": "string"
+    }
+  },
+  "required": [
+    "critic_model",
+    "records",
+    "schema"
+  ],
+  "title": "Provenance",
+  "type": "object"
+}

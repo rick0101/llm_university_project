@@ -1,44 +1,38 @@
-"""Regression coverage for DeepSeek responses exhausted by hidden reasoning."""
+"""Regression coverage for DeepSeek responses exhausted by hidden reasoning (via OpenRouter)."""
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+from paperhunter.llm.client import OpenRouterChat
 from paperhunter.utils import llm_factory
-
-
-class _FakeDeepSeek:
-    """Minimal DeepSeek-like double with a deterministic completion queue."""
-
-    provider = "deepseek"
-    model = "deepseek-v4-pro"
-    thinking_enabled = True
-
-    def __init__(self, responses):
-        self._responses = list(responses)
-        self.calls = 0
-
-    def complete(self, prompt):
-        self.calls += 1
-        return self._responses.pop(0)
+from tests.fakes import streamed
 
 
 def _response(text: str, finish_reason: str):
-    return SimpleNamespace(
-        text=text,
-        additional_kwargs={"finish_reason": finish_reason},
-    )
+    usage = SimpleNamespace(prompt_tokens=10, completion_tokens=20, total_tokens=30)
+    message = SimpleNamespace(content=text)
+    return streamed(SimpleNamespace(
+        choices=[SimpleNamespace(message=message, finish_reason=finish_reason)], usage=usage
+    ))
 
 
 def test_retry_wrapper_does_not_duplicate_model_level_empty_reasoning_recovery():
-    """Il wrapper accetta il testo già recuperato da DeepSeekLLM.complete()."""
-    llm = _FakeDeepSeek([_response('[{"key":"intro"}]', "stop")])
-
-    result = llm_factory._llm_call_deepseek(
-        llm,
-        "produce a JSON outline",
-        retries=0,
-        base_delay=0,
-        max_delay=0,
-    )
+    """L'adattatore accetta il testo già recuperato da OpenRouterChat.complete()."""
+    client = MagicMock()
+    client.chat.completions.create.side_effect = [
+        _response("", "length"),
+        _response('[{"key":"intro"}]', "stop"),
+    ]
+    with patch("openai.OpenAI", return_value=client):
+        llm = OpenRouterChat(api_key="test", thinking_enabled=True, max_retries=0)
+        result = llm_factory.llm_call_with_retry(
+            llm,
+            "produce a JSON outline",
+            max_retries=0,
+            base_delay=0,
+            max_delay=0,
+        )
 
     assert result == '[{"key":"intro"}]'
-    assert llm.calls == 1
+    # Una richiesta con il thinking e un solo recupero senza: l'adattatore non ne aggiunge.
+    assert client.chat.completions.create.call_count == 2

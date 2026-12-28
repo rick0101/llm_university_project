@@ -1,0 +1,287 @@
+{
+  "$defs": {
+    "CallTokens": {
+      "additionalProperties": false,
+      "description": "Token di una chiamata: tutti e quattro obbligatori, null se la risposta non li dà.",
+      "properties": {
+        "cached": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Token letti dalla cache, o null",
+          "title": "Cached"
+        },
+        "completion": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Token della risposta, o null",
+          "title": "Completion"
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Token del prompt, o null",
+          "title": "Prompt"
+        },
+        "reasoning": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Token di ragionamento, o null",
+          "title": "Reasoning"
+        }
+      },
+      "required": [
+        "prompt",
+        "completion",
+        "reasoning",
+        "cached"
+      ],
+      "title": "CallTokens",
+      "type": "object"
+    }
+  },
+  "$id": "paperhunter:call/1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Una riga ``call/1`` di ``calls.jsonl``, scritta alla fine della chiamata.\n\nStretto (niente conversioni: ``3.0`` non è un intero, un booleano non è un numero) e\nimmutabile. I quattro facoltativi (``call_id``, ``continuation``, ``fallback``, ``error``)\nvalgono None quando mancano e non compaiono nel dump: null vale come assente. I null dei\ncampi obbligatori restano. ``to_line`` dà la riga senza a capo, con le stesse opzioni di\n``CallLog.append`` (chiavi ordinate, Unicode letterale).\n\nUn campo ignoto rende la riga non valida, come per il harness: non c'è nulla da conservare.",
+  "properties": {
+    "attempts": {
+      "description": "Tentativi (≥ 1)",
+      "minimum": 1,
+      "title": "Attempts",
+      "type": "integer"
+    },
+    "call_id": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "ID della chiamata (facoltativo)",
+      "title": "Call Id"
+    },
+    "continuation": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Continuazione senza thinking",
+      "title": "Continuation"
+    },
+    "cost": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "usage.cost in USD; 0 per una chiamata locale gratuita; null se ignoto",
+      "title": "Cost"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "pattern": "^[A-Za-z0-9_.:-]{1,64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Tipo d'errore, mai il messaggio",
+      "title": "Error"
+    },
+    "fallback": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Ripiego",
+      "title": "Fallback"
+    },
+    "finish_reason": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Motivo di fine, o null",
+      "title": "Finish Reason"
+    },
+    "kind": {
+      "description": "Tipo di chiamata",
+      "enum": [
+        "chat",
+        "embedding"
+      ],
+      "title": "Kind",
+      "type": "string"
+    },
+    "latency_ms": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "minimum": 0,
+          "type": "number"
+        }
+      ],
+      "description": "Durata della chiamata in millisecondi",
+      "title": "Latency Ms"
+    },
+    "model": {
+      "anyOf": [
+        {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Modello effettivo dalla risposta, o null",
+      "title": "Model"
+    },
+    "model_requested": {
+      "description": "Modello chiesto dalla config",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$",
+      "title": "Model Requested",
+      "type": "string"
+    },
+    "provider": {
+      "anyOf": [
+        {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Provider dalla risposta, o null",
+      "title": "Provider"
+    },
+    "role": {
+      "description": "Ruolo del chiamante (writer, critic, embedder, ...)",
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "title": "Role",
+      "type": "string"
+    },
+    "run_id": {
+      "description": "Run della chiamata (testo libero non vuoto)",
+      "minLength": 1,
+      "title": "Run Id",
+      "type": "string"
+    },
+    "schema": {
+      "const": "call/1",
+      "default": "call/1",
+      "title": "Schema",
+      "type": "string"
+    },
+    "stage": {
+      "description": "Fase della pipeline (ingest, write, ...)",
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "title": "Stage",
+      "type": "string"
+    },
+    "tier": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Tier della config, o null",
+      "title": "Tier"
+    },
+    "tokens": {
+      "$ref": "#/$defs/CallTokens",
+      "description": "Token della chiamata"
+    },
+    "ts": {
+      "description": "Fine della chiamata: istante ISO 8601 con fuso, testo",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})$",
+      "title": "Ts",
+      "type": "string"
+    }
+  },
+  "required": [
+    "ts",
+    "run_id",
+    "stage",
+    "role",
+    "kind",
+    "tier",
+    "model_requested",
+    "model",
+    "provider",
+    "tokens",
+    "cost",
+    "finish_reason",
+    "latency_ms",
+    "attempts",
+    "schema"
+  ],
+  "title": "CallRecord",
+  "type": "object"
+}

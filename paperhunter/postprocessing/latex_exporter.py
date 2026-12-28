@@ -1,98 +1,88 @@
-"""postprocessing/latex_exporter.py — Export LaTeX del survey generato.
+"""
+Il survey in LaTeX: da ``survey.md`` a ``survey.tex``, con uno di tre template.
 
-Converte il paper Markdown prodotto dalla pipeline agentica in formato LaTeX
-compilabile, con supporto per tre template:
+Si converte il Markdown che la pipeline scrive e quello che può metterci chi corregge a mano (note,
+immagini, codice, formule). Un carattere o è testo, e si protegge, o è LaTeX scritto da qui
+(``_tex``): nel ``.tex`` c'è solo ASCII, e nessuna parte si ritocca dopo.
 
-- **acl**: ACL Anthology style (``acl_natbib``)
-- **ieeetran**: IEEE Transactions style
-- **plain**: template minimale ``article``
-
-Gestisce la conversione di:
-- Heading (``#`` → ``\\section{}``, ``##`` → ``\\subsection{}``, …)
-- Formattazione (``**bold**`` → ``\\textbf{}``, ``*italic*`` → ``\\textit{}``, …)
-- Citazioni (``[bibtex_key]`` → ``\\cite{bibtex_key}``)
-- Tabelle Markdown → ``tabular`` LaTeX
-- Figure placeholder
-- Footnote, URL, elenchi puntati/numerati
-
-Uso tipico::
-
-    from paperhunter.postprocessing.latex_exporter import (
-        markdown_to_latex,
-        export_latex,
-        export_latex_from_state,
-    )
-
-    # Conversione diretta
-    latex_content = markdown_to_latex(md_text, template="acl", bib_file="refs.bib")
-
-    # Export su file
-    tex_path = export_latex(
-        md_content=md_text,
-        output_path="output/survey.tex",
-        bib_file="references.bib",
-        template="ieeetran",
-    )
-
-    # Da SurveyState
-    tex_path = export_latex_from_state(state, output_dir="output/versions/v1.0/")
+Prima di scrivere, ``validate_citation_integrity`` controlla che testo, ``.bib`` e manifest
+concordino.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import time
+import shlex
+import shutil
+import subprocess
+import tempfile
+import unicodedata
+from collections.abc import Callable
 from datetime import datetime
+from functools import cache
+from itertools import groupby
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote, unquote
 
+from paperhunter import corpora
+from paperhunter.catalog.bib_file import RECORD_URL, load_master_bib
 from paperhunter.config import settings
-from paperhunter.utils.logging_setup import (
-    get_logger,
-    print_panel,
-    print_success,
-    print_table,
-    print_warning,
-)
+from paperhunter.errors import DataError, InfraError
+from paperhunter.utils.files import write_atomic
+from paperhunter.utils.logging_setup import get_logger, print_success
 
 logger = get_logger(__name__)
 
+NOT_IN_DBLP = "non è in DBLP, e citability.require_dblp lo chiede"
 
-class CitationIntegrityError(RuntimeError):
-    """L'export finale è stato bloccato da una violazione citazionale."""
 
-    def __init__(self, message: str, report: dict[str, Any] | None = None):
+class CitationIntegrityError(DataError, RuntimeError):
+    """L'export finale è stato bloccato da una violazione citazionale.
+
+    Dati non validi: la CLI esce con 4 (``DataError``); resta anche un ``RuntimeError``.
+    """
+
+    def __init__(self, message: str, report: Optional[dict[str, Any]] = None):
         super().__init__(message)
         self.report = report or {}
 
 
-def _extract_markdown_citation_keys(text: str) -> set[str]:
-    """Estrae chiavi citazionali, incluse liste ``[key1, key2]``."""
-    keys: set[str] = set()
-    false_prefixes = (
-        "Table", "Figure", "Fig", "Section", "Appendix", "Equation",
-        "Algorithm", "Step", "SUPPORTED", "NOT_SUPPORTED",
-    )
-    for match in re.finditer(r"\[([^\]]+)\]", text):
-        if match.end() < len(text) and text[match.end()] == "(":
-            continue
-        for raw_key in re.split(r"[,;]", match.group(1)):
-            key = raw_key.strip()
-            if any(key.startswith(prefix) for prefix in false_prefixes):
-                continue
-            if (
-                re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]+", key)
-                and "_" in key
-                and any(char.isdigit() for char in key)
-            ):
-                keys.add(key)
-    return keys
+# ============================================================================
+# Che cosa è una citazione
+# ============================================================================
+
+_BRACKETS = re.compile(r"\[([^\[\]]+)\](?!\()")  # seguite da una tonda sono un link
+# «Table_1», non «Figueroa_2020_Attacks»
+_NOT_A_KEY = re.compile(r"(?:Table|Tab|Figure|Fig|Section|Sec|Appendix|Equation|Eq|Algorithm|Step)"
+                        r"s?_?\w{0,4}")
 
 
-def _find_dblp_manifest(bib_path: Path) -> Path | None:
+def _is_key(key: str) -> bool:
+    return bool("_" in key and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*", key)
+                and not _NOT_A_KEY.fullmatch(key))
+
+
+def cited_in(text: str) -> list[str]:
+    """Le chiavi citate in un testo Markdown, una per volta che ci sono; anche ``[key1, key2]``.
+    Il codice e le formule non citano niente."""
+    return [key for found in _BRACKETS.finditer(_hide(text))
+            for raw in re.split(r"[,;]", found[1]) if _is_key(key := raw.strip())]
+
+
+def _cite(brackets: re.Match[str]) -> str:
+    """Le stesse chiavi in ``\\cite``; il resto delle quadre, se c'è, è testo."""
+    pieces = re.split(r"([,;])", brackets[1])
+    keys = [piece.strip() for piece in pieces[::2]]
+    if all(map(_is_key, keys)):
+        return _tex(f"\\cite{{{', '.join(keys)}}}")
+    return "[" + "".join(_tex(f"\\cite{{{piece.strip()}}}") if _is_key(piece.strip()) else piece
+                         for piece in pieces) + "]"
+
+
+def _find_dblp_manifest(bib_path: Path) -> Optional[Path]:
     candidates = [
         bib_path.with_name("references_dblp_manifest.json"),
         Path(settings.output.base_dir) / "references_dblp_manifest.json",
@@ -104,10 +94,14 @@ def validate_citation_integrity(
     md_content: str,
     bib_path: str | Path | None,
     *,
-    require_dblp: bool = True,
+    require_dblp: bool = False,
 ) -> dict[str, Any]:
-    """Fail-closed gate: testo, BibTeX e manifest DBLP devono concordare."""
-    cited_keys = _extract_markdown_citation_keys(md_content)
+    """Fail-closed gate: testo, BibTeX e manifest devono concordare.
+
+    Di ogni opera citata il manifest deve avere un record verificato, con l'impronta della voce e
+    un'identità canonica: DBLP, DOI (Crossref) o arXiv; solo DBLP con ``require_dblp``.
+    """
+    cited_keys = set(cited_in(md_content))
     internal_refs = sorted(set(re.findall(r"\[(?:l2_|cluster_)[^\]]+\]", md_content)))
     errors: list[str] = []
     if internal_refs:
@@ -121,8 +115,6 @@ def validate_citation_integrity(
         duplicate_keys: set[str] = set()
         resolved_bib = None
     else:
-        from paperhunter.ingestion.bibtex_generator import load_master_bib
-
         resolved_bib = Path(bib_path)
         raw_bib = resolved_bib.read_text(encoding="utf-8")
         raw_keys = re.findall(r"@\w+\{([^,]+),", raw_bib)
@@ -135,31 +127,37 @@ def validate_citation_integrity(
     if missing:
         errors.append(f"citazioni senza entry BibTeX: {', '.join(sorted(missing))}")
 
-    manifest_path: Path | None = None
+    manifest_path: Optional[Path] = None
     manifest: dict[str, Any] = {}
-    if require_dblp and resolved_bib is not None:
+    if resolved_bib is not None:
         manifest_path = _find_dblp_manifest(resolved_bib)
         if manifest_path is None:
-            errors.append("manifest DBLP assente: re-eseguire l'ingestion strict")
+            errors.append("manifest assente: references_dblp_manifest.json va accanto al .bib")
         else:
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
-                errors.append(f"manifest DBLP illeggibile: {exc}")
+                errors.append(f"manifest illeggibile: {exc}")
 
         for key in sorted(cited_keys & set(entries)):
             record = manifest.get(key)
             if not isinstance(record, dict) or not record.get("verified"):
-                errors.append(f"{key}: record DBLP non verificato nel manifest")
+                errors.append(f"{key}: record non verificato nel manifest")
                 continue
-            dblp_key = str(record.get("dblp_key") or "")
-            dblp_url = str(record.get("dblp_url") or "")
-            if not dblp_key or "dblp.org/rec/" not in dblp_url:
-                errors.append(f"{key}: identità/URL DBLP canonici mancanti")
+            source, url = record.get("source"), str(record.get("url") or "")
+            if source not in ("crossref", "arxiv"):  # nella v3.6 ``source`` non c'è: è DBLP
+                dblp_key = str(record.get("dblp_key") or "")
+                dblp_url = str(record.get("dblp_url") or "")
+                if not dblp_key or "dblp.org/rec/" not in dblp_url:
+                    errors.append(f"{key}: identità/URL DBLP canonici mancanti")
+            elif require_dblp:
+                errors.append(f"{key}: {NOT_IN_DBLP}")
+            elif not url.startswith(RECORD_URL[source]) or url == RECORD_URL[source]:
+                errors.append(f"{key}: identità/URL canonici mancanti")
             expected_hash = record.get("bibtex_sha256")
             actual_hash = hashlib.sha256(entries[key].strip().encode("utf-8")).hexdigest()
             if expected_hash != actual_hash:
-                errors.append(f"{key}: entry BibTeX diversa da quella verificata su DBLP")
+                errors.append(f"{key}: entry BibTeX diversa da quella verificata")
 
     report = {
         "cited_keys": sorted(cited_keys),
@@ -169,1293 +167,614 @@ def validate_citation_integrity(
         "passed": not errors,
     }
     if errors:
-        raise CitationIntegrityError(
-            "Export LaTeX bloccato: " + "; ".join(errors), report=report,
-        )
+        said = "Export LaTeX bloccato: " + "; ".join(errors)
+        if manifest_path is None:
+            release = f"corpus release --out {shlex.quote(str(settings.output.base_dir))}"
+            said += f". La bibliografia verificata la scrive «{corpora.command(release)}»"
+        raise CitationIntegrityError(said, report=report)
     return report
 
 
 # ============================================================================
-# Template LaTeX
+# Il documento
 # ============================================================================
 
-_TEMPLATE_ACL = r"""\documentclass[11pt,a4paper]{{article}}
-\usepackage[hyperref]{{ntheorem}}
-\usepackage{{times}}
-\usepackage{{latexsym}}
-\usepackage{{graphicx}}
-\usepackage{{booktabs}}
-\usepackage{{tabularx}}
-\usepackage{{amsmath}}
-\usepackage{{amssymb}}
-\usepackage{{url}}
-\usepackage[T1]{{fontenc}}
-\usepackage[utf8]{{inputenc}}
-\usepackage{{microtype}}
-\usepackage{{natbib}}
-\usepackage{{hyperref}}
-\hypersetup{{hidelinks}}
-\usepackage{{cleveref}}
-
-\title{{{title}}}
-\author{{{author}}}
-\date{{{date}}}
-
-\setlength{{\emergencystretch}}{{3em}}
-
-\begin{{document}}
-\maketitle
-
-{body}
-
-\bibliographystyle{{abbrv}}
-\bibliography{{{bibfile}}}
-
-\end{{document}}
-"""
-
-_TEMPLATE_IEEETRAN = r"""\documentclass[conference]{{IEEEtran}}
-\usepackage{{cite}}
-\usepackage{{amsmath,amssymb,amsfonts}}
-\usepackage{{graphicx}}
-\usepackage{{booktabs}}
-\usepackage{{tabularx}}
-\usepackage{{textcomp}}
-\usepackage{{xcolor}}
-\usepackage[T1]{{fontenc}}
-\usepackage[utf8]{{inputenc}}
-\usepackage{{hyperref}}
-\hypersetup{{hidelinks}}
-\usepackage{{url}}
-
-\title{{{title}}}
-\author{{{author}}}
-\date{{{date}}}
-
-\setlength{{\emergencystretch}}{{3em}}
-
-\begin{{document}}
-\maketitle
-
-{body}
-
-\bibliographystyle{{IEEEtran}}
-\bibliography{{{bibfile}}}
-
-\end{{document}}
-"""
-
-_TEMPLATE_PLAIN = r"""\documentclass[12pt,a4paper]{{article}}
-\usepackage{{graphicx}}
-\usepackage{{booktabs}}
-\usepackage{{tabularx}}
-\usepackage{{amsmath}}
-\usepackage{{amssymb}}
-\usepackage{{url}}
-\usepackage[T1]{{fontenc}}
-\usepackage[utf8]{{inputenc}}
-\usepackage{{hyperref}}
-\hypersetup{{hidelinks}}
-
-\title{{{title}}}
-\author{{{author}}}
-\date{{{date}}}
-
-\setlength{{\emergencystretch}}{{3em}}
-
-\begin{{document}}
-\maketitle
-
-{body}
-
-\bibliographystyle{{abbrv}}
-\bibliography{{{bibfile}}}
-
-\end{{document}}
-"""
-
-_TEMPLATES: dict[str, str] = {
-    "acl": _TEMPLATE_ACL,
-    "ieeetran": _TEMPLATE_IEEETRAN,
-    "plain": _TEMPLATE_PLAIN,
+# Senza ``geometry`` i margini di ``article`` lasciano al testo, e alle tabelle, metà del foglio
+_PAGE = r"""\usepackage{microtype}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage[skip=6pt,font=small,labelfont=bf]{caption}
+\usepackage[numbers,sort&compress]{natbib}"""
+# Come comincia, e lo stile della bibliografia: questi stampano l'indirizzo di ogni voce
+_TEMPLATES = {
+    "acl": ("\\documentclass[11pt,a4paper]{article}\n\\usepackage{times}\n" + _PAGE,
+            "IEEEtranN"),
+    # Tante tabelle in poco testo: di suo LaTeX ne tiene in sospeso poche, e poi si ferma
+    "ieeetran": (r"""\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\extrafloats{500}
+\maxdeadcycles=1000""", "IEEEtran"),
+    "plain": ("\\documentclass[12pt,a4paper]{article}\n" + _PAGE, "IEEEtranN"),
 }
+_TWO_COLUMNS = {"ieeetran"}  # qui ``longtable`` non può stare
+_MANY = 12  # sezioni e sottosezioni: chi ne ha di più ha un indice, su una colonna
 
+_DOCUMENT = r"""{start}
+\usepackage[T1]{{fontenc}}
+\usepackage{{amsmath,amssymb}}
+\usepackage{{graphicx}}
+\usepackage{{array,booktabs,longtable}}
+\usepackage{{xurl}}
+\usepackage[hidelinks]{{hyperref}}
+{declared}
+\title{{{title}}}
+\author{{{author}}}
+\date{{{date}}}
 
-# ============================================================================
-# Caratteri speciali LaTeX
-# ============================================================================
+\setlength{{\emergencystretch}}{{3em}}
+\frenchspacing
 
-_LATEX_SPECIAL_CHARS: dict[str, str] = {
-    "&": r"\&",
-    "%": r"\%",
-    "$": r"\$",
-    "#": r"\#",
-    "_": r"\_",
-    "{": r"\{",
-    "}": r"\}",
-    "~": r"\textasciitilde{}",
-    "^": r"\textasciicircum{}",
-}
+\begin{{document}}
+\maketitle
 
-# Regex per caratteri speciali (escludi backslash che trattiamo separatamente)
-_SPECIAL_CHARS_RE = re.compile(r"([&%$#_{}~^])")
+{body}
 
+\bibliographystyle{{{style}}}
+\bibliography{{{bibfile}}}
 
-# ============================================================================
-# Sanitizzazione post-conversione del LaTeX generato da LLM
-# ============================================================================
+\end{{document}}
+"""
 
-def _sanitize_latex(latex_content: str, bib_keys: set[str] | None = None) -> str:
-    """Sanitizza il LaTeX generato, correggendo errori tipici da output LLM.
+# «*December 2026*» sotto il titolo; prima della v4 c'era anche la versione
+_DATED = re.compile(r"\A(\s*#[^\n]*\n)\s*\*(?:Version [\d.]+ — )?((?:January|February|March|April|"
+                    r"May|June|July|August|September|October|November|December) \d{4})\*\n")
 
-    Applica le seguenti correzioni:
-    Non elimina mai citazioni o placeholder: il gate fail-closed deve
-    segnalarli prima della scrittura del file finale.
-    """
-    text = latex_content
 
-    # Normalize Unicode typography and symbols unsupported by the legacy Times
-    # font used by the article templates. Keep replacements deterministic and
-    # LaTeX-native so the generated source compiles without dropped glyphs.
-    unicode_replacements = {
-        "\u00d7": r"$\times$",
-        "\u03c4": r"$\tau$",
-        "\u2011": "-",
-        "\u2018": "'",
-        "\u2019": "'",
-        "\u201c": "``",
-        "\u201d": "''",
-        "\u202f": " ",
-    }
-    for source, replacement in unicode_replacements.items():
-        text = text.replace(source, replacement)
+def markdown_to_latex(md_content: str, *, template: str = "acl", bib_file: str = "references",
+                      bib: str = "", title: Optional[str] = None, author: str = "") -> str:
+    """Il documento LaTeX di un survey in Markdown.
 
-    # Unicode dashes → LaTeX dashes
-    text = text.replace("\u2014", "---")   # em-dash
-    text = text.replace("\u2013", "--")     # en-dash
-
-    # 3. Escape & dentro \textbf{} (tipico in tabelle generate dal LLM)
-    def _fix_textbf_ampersand(m: re.Match) -> str:
-        inner = re.sub(r"(?<!\\)&", r"\\&", m.group(1))
-        return r"\textbf{" + inner + "}"
-
-    text = re.sub(r"\\textbf\{([^}]*&[^}]*)\}", _fix_textbf_ampersand, text)
-
-    # 3b. Escape bare % (commento LaTeX) dentro il testo generato dal LLM.
-    #     Tocca solo righe che contengono testo visibile prima del %;
-    #     non tocca % già escaped (\%) né righe che iniziano con %.
-    def _escape_percent(line: str) -> str:
-        if line.lstrip().startswith("%"):
-            return line  # commento LaTeX legittimo
-        return re.sub(r"(?<!\\)%", r"\\%", line)
-
-    text = "\n".join(_escape_percent(l) for l in text.split("\n"))
-
-    # 4. Subscript bare → math mode (es. ASR_k → ASR$_{k}$)
-    #    Proteggi comandi LaTeX che usano legittimamente _
-    _prot: dict[str, str] = {}
-    _cnt = [0]
-
-    def _protect(m: re.Match) -> str:
-        key = f"\x00PROT{_cnt[0]}\x00"
-        _cnt[0] += 1
-        _prot[key] = m.group(0)
-        return key
-
-    # Proteggi comandi LaTeX che usano legittimamente _ nei loro argomenti
-    text = re.sub(r"\\(?:cite|label|ref|url|cref|Cref|href)\{[^}]*\}", _protect, text)
-    text = re.sub(r"\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}", _protect, text)
-    text = re.sub(r"\\(?:caption|bibliography)\{[^}]*\}", _protect, text)
-    text = re.sub(r"\$[^$]+\$", _protect, text)
-    text = re.sub(r"(?<!\\)%.*$", _protect, text, flags=re.MULTILINE)
-    # Fix bare subscripts
-    text = re.sub(
-        r"(?<![\\$])(\b[A-Za-z][A-Za-z0-9]*)_([A-Za-z0-9]+)\b",
-        lambda m: m.group(1) + "$_{" + m.group(2) + "}$",
-        text,
-    )
-    for key, val in _prot.items():
-        text = text.replace(key, val)
-
-    return text
-
-
-def _load_bib_keys(bib_path: Path | str | None) -> set[str] | None:
-    """Carica le chiavi BibTeX da un file .bib. Ritorna None se non disponibile."""
-    if bib_path is None:
-        return None
-    bib_path = Path(bib_path)
-    if not bib_path.exists():
-        return None
-    try:
-        content = bib_path.read_text(encoding="utf-8")
-        return set(re.findall(r"@\w+\{([^,]+),", content))
-    except Exception:
-        return None
-
-
-# ============================================================================
-# Conversione Markdown → LaTeX (funzioni interne)
-# ============================================================================
-
-def _escape_latex(text: str) -> str:
-    """Esegue l'escape dei caratteri speciali LaTeX nel testo piano.
-
-    NON tocca i comandi LaTeX già presenti (es. ``\\cite{}``, ``\\textbf{}``).
-    Lavora solo su testo semplice, non su blocchi di codice.
-    """
-    # Proteggi i backslash esistenti (non li raddoppiamo se già parte di comandi)
-    # Non facciamo escape del backslash qui: lo gestiscono i converter
-    result = _SPECIAL_CHARS_RE.sub(
-        lambda m: _LATEX_SPECIAL_CHARS[m.group(1)], text
-    )
-    return result
-
-
-def _convert_headings(text: str) -> str:
-    """Converte heading Markdown in comandi LaTeX di sezionamento.
-
-    - ``# Title``   → ``\\section{Title}``
-    - ``## Title``  → ``\\subsection{Title}``
-    - ``### Title`` → ``\\subsubsection{Title}``
-    - ``#### Title`` → ``\\paragraph{Title}``
-    """
-    mapping = {
-        1: "section",
-        2: "subsection",
-        3: "subsubsection",
-        4: "paragraph",
-    }
-
-    def _heading_replacer(match: re.Match) -> str:
-        level = len(match.group(1))
-        title = match.group(2).strip()
-        cmd = mapping.get(level, "paragraph")
-        return f"\\{cmd}{{{title}}}"
-
-    return re.sub(r"^(#{1,4})\s+(.+)$", _heading_replacer, text, flags=re.MULTILINE)
-
-
-def _convert_citations(text: str) -> str:
-    r"""Converte citazioni ``[bibtex_key]`` in ``\cite{bibtex_key}``.
-
-    Gestisce citazioni multiple: ``[key1, key2]`` → ``\\cite{key1, key2}``
-    e singole: ``[Key_2023_Word]`` → ``\\cite{Key_2023_Word}``.
-
-    Ignora link Markdown ``[text](url)`` e referenze ``[Figure 1]``, ``[Table 2]``.
-    """
-    # Pattern per citazioni singole [Key_YYYY_Word] o multiple [key1, key2]
-    # Deve matchare: lettere, numeri, underscore, trattini; opzionalmente separati da virgola
-    # Non matchare: [text](url) — link Markdown
-    # Non matchare: [Figure X], [Table X], [Section X], [Appendix X]
-
-    def _cite_replacer(match: re.Match) -> str:
-        inner = match.group(1).strip()
-
-        # Ignora se seguito da (url) — link Markdown
-        end_pos = match.end()
-        rest = text[end_pos:end_pos + 1] if end_pos < len(text) else ""
-        if rest == "(":
-            return match.group(0)
-
-        # Ignora referenze a figure/tabelle/sezioni
-        ignore_prefixes = (
-            "Figure", "Fig.", "Table", "Tab.", "Section", "Sec.",
-            "Appendix", "App.", "Equation", "Eq.", "Algorithm", "Alg.",
-            "Chapter", "Ch.", "Listing", "Theorem", "Lemma", "Definition",
-        )
-        stripped = inner.lstrip()
-        for prefix in ignore_prefixes:
-            if stripped.startswith(prefix):
-                return match.group(0)
-
-        # Ignora se contiene solo numeri (es. [1], [42])
-        if inner.strip().isdigit():
-            return match.group(0)
-
-        # Ignora placement specifier LaTeX (es. [htbp], [h], [!ht])
-        if re.match(r"^[!htbpH]+$", inner.strip()):
-            return match.group(0)
-
-        # Ignora se contiene spazi e non sembra una lista di chiavi BibTeX
-        # Le chiavi BibTeX tipiche: Author_YYYY_Word, autore2024keyword
-        keys = [k.strip() for k in re.split(r"[,;]", inner)]
-        bibtex_pattern = re.compile(r"^[A-Za-z][A-Za-z0-9_\-]+$")
-        if all(bibtex_pattern.match(k) for k in keys if k):
-            cite_keys = ", ".join(keys)
-            return f"\\cite{{{cite_keys}}}"
-
-        return match.group(0)
-
-    return re.sub(r"\[([^\]]+)\]", _cite_replacer, text)
-
-
-def _convert_bold_italic(text: str) -> str:
-    r"""Converte formattazione inline Markdown in comandi LaTeX.
-
-    - ``**bold**``   → ``\textbf{bold}``
-    - ``*italic*``   → ``\textit{italic}``
-    - ``***both***`` → ``\textbf{\textit{both}}``
-    - `` `code` ``   → ``\texttt{code}``
-    """
-    # Bold + italic (***text***)
-    text = re.sub(r"\*\*\*(.+?)\*\*\*", r"\\textbf{\\textit{\1}}", text)
-    # Bold (**text**)
-    text = re.sub(r"\*\*(.+?)\*\*", r"\\textbf{\1}", text)
-    # Italic (*text*) — non matchare ** o *non seguito da testo*
-    text = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"\\textit{\1}", text)
-    # Inline code (`code`)
-    text = re.sub(r"`([^`]+)`", r"\\texttt{\1}", text)
-    return text
-
-
-def _convert_urls(text: str) -> str:
-    r"""Converte link Markdown ``[text](url)`` in ``\href{url}{text}``."""
-    return re.sub(
-        r"\[([^\]]+)\]\(([^)]+)\)",
-        r"\\href{\2}{\1}",
-        text,
-    )
-
-
-def _convert_lists(text: str) -> str:
-    r"""Converte elenchi Markdown in ambienti LaTeX itemize/enumerate.
-
-    Elenchi puntati (``- item``, ``* item``) → ``\begin{itemize}``
-    Elenchi numerati (``1. item``) → ``\begin{enumerate}``
-    """
-    lines = text.split("\n")
-    result: list[str] = []
-    in_list: str | None = None  # "itemize" o "enumerate"
-
-    for line in lines:
-        stripped = line.strip()
-
-        # Elenco puntato
-        bullet_match = re.match(r"^[-*]\s+(.+)$", stripped)
-        # Elenco numerato
-        enum_match = re.match(r"^\d+\.\s+(.+)$", stripped)
-
-        if bullet_match:
-            if in_list != "itemize":
-                if in_list:
-                    result.append(f"\\end{{{in_list}}}")
-                result.append("\\begin{itemize}")
-                in_list = "itemize"
-            result.append(f"  \\item {bullet_match.group(1)}")
-
-        elif enum_match:
-            if in_list != "enumerate":
-                if in_list:
-                    result.append(f"\\end{{{in_list}}}")
-                result.append("\\begin{enumerate}")
-                in_list = "enumerate"
-            result.append(f"  \\item {enum_match.group(1)}")
-
-        else:
-            if in_list and stripped == "":
-                # Riga vuota chiude la lista
-                result.append(f"\\end{{{in_list}}}")
-                in_list = None
-            elif in_list and stripped:
-                # Riga non vuota, non lista → chiudi lista
-                result.append(f"\\end{{{in_list}}}")
-                in_list = None
-                result.append(line)
-            else:
-                result.append(line)
-
-    # Chiudi lista rimasta aperta
-    if in_list:
-        result.append(f"\\end{{{in_list}}}")
-
-    return "\n".join(result)
-
-
-def _convert_tables(text: str) -> str:
-    r"""Converte tabelle Markdown in ambiente ``tabular`` LaTeX.
-
-    Input::
-
-        | Header1 | Header2 | Header3 |
-        |---------|---------|---------|
-        | Cell1   | Cell2   | Cell3   |
-
-    Output::
-
-        \begin{table}[htbp]
-        \centering
-        \begin{tabular}{lll}
-        \toprule
-        Header1 & Header2 & Header3 \\
-        \midrule
-        Cell1 & Cell2 & Cell3 \\
-        \bottomrule
-        \end{tabular}
-        \end{table}
-    """
-    lines = text.split("\n")
-    result: list[str] = []
-    i = 0
-
-    while i < len(lines):
-        line = lines[i]
-
-        # Rileva inizio tabella: riga con |
-        if re.match(r"^\s*\|.+\|", line):
-            table_lines: list[str] = []
-
-            # Raccogli tutte le righe della tabella
-            while i < len(lines) and re.match(r"^\s*\|.+\|", lines[i]):
-                table_lines.append(lines[i])
-                i += 1
-
-            # Parse della tabella
-            if len(table_lines) >= 2:
-                result.append(_markdown_table_to_latex(table_lines))
-            else:
-                result.extend(table_lines)
-        else:
-            result.append(line)
-            i += 1
-
-    return "\n".join(result)
-
-
-def _markdown_table_to_latex(table_lines: list[str]) -> str:
-    """Converte righe di una tabella Markdown in LaTeX tabular."""
-
-    def _parse_row(line: str) -> list[str]:
-        """Estrae celle da una riga di tabella Markdown."""
-        # Rimuovi | iniziale e finale, poi splitta per |
-        stripped = line.strip()
-        if stripped.startswith("|"):
-            stripped = stripped[1:]
-        if stripped.endswith("|"):
-            stripped = stripped[:-1]
-        return [cell.strip() for cell in stripped.split("|")]
-
-    def _is_separator(line: str) -> bool:
-        """Verifica se la riga è un separatore (es. |---|---|)."""
-        return bool(re.match(r"^\s*\|[\s\-:]+(\|[\s\-:]+)*\|\s*$", line))
-
-    def _escape_cell(cell: str) -> str:
-        """Escape separators that are literal Markdown-cell content in LaTeX."""
-        return re.sub(r"(?<!\\)&", r"\\&", cell)
-
-    # Parse righe
-    header_cells: list[str] = []
-    data_rows: list[list[str]] = []
-
-    for idx, line in enumerate(table_lines):
-        if _is_separator(line):
-            continue
-        cells = [_escape_cell(cell) for cell in _parse_row(line)]
-        if not header_cells:
-            header_cells = cells
-        else:
-            data_rows.append(cells)
-
-    if not header_cells:
-        return "\n".join(table_lines)
-
-    n_cols = len(header_cells)
-    col_spec = rf"@{{}}*{{{n_cols}}}{{>{{\raggedright\arraybackslash}}X}}@{{}}"
-
-    # Costruisci LaTeX. ``tabularx`` constrains the table to the text width and
-    # wraps long benchmark descriptions instead of emitting off-page boxes.
-    latex_lines = [
-        "\\begin{table}[htbp]",
-        "\\centering",
-        "\\small",
-        f"\\begin{{tabularx}}{{\\textwidth}}{{{col_spec}}}",
-        "\\toprule",
-        " & ".join(header_cells) + " \\\\",
-        "\\midrule",
-    ]
-
-    for row in data_rows:
-        # Pad row se necessario
-        while len(row) < n_cols:
-            row.append("")
-        latex_lines.append(" & ".join(row[:n_cols]) + " \\\\")
-
-    latex_lines.extend([
-        "\\bottomrule",
-        "\\end{tabularx}",
-        "\\end{table}",
-    ])
-
-    return "\n".join(latex_lines)
-
-
-def _convert_code_blocks(text: str) -> str:
-    r"""Converte blocchi di codice fenced (````python ... ````) in ``verbatim``.
-
-    Se il linguaggio è specificato, usa l'ambiente verbatim semplice.
-    """
-    def _code_block_replacer(match: re.Match) -> str:
-        code = match.group(2)
-        return f"\\begin{{verbatim}}\n{code}\n\\end{{verbatim}}"
-
-    return re.sub(
-        r"```(\w*)\n(.*?)```",
-        _code_block_replacer,
-        text,
-        flags=re.DOTALL,
-    )
-
-
-def _convert_horizontal_rules(text: str) -> str:
-    r"""Converte ``---`` (regole orizzontali) in ``\noindent\rule{\textwidth}{0.4pt}``."""
-    return re.sub(
-        r"^-{3,}\s*$",
-        r"\\noindent\\rule{\\textwidth}{0.4pt}",
-        text,
-        flags=re.MULTILINE,
-    )
-
-
-def _convert_footnotes(text: str) -> str:
-    r"""Converte footnote Markdown ``[^1]: text`` → ``\footnote{text}``.
-
-    Nota: il supporto è semplificato. Converte referenze inline
-    ``text[^1]`` → ``text\footnote{...}`` quando la definizione esiste.
-    """
-    # Raccogli definizioni
-    footnote_defs: dict[str, str] = {}
-    text_cleaned = text
-    for match in re.finditer(r"^\[\^(\w+)\]:\s*(.+)$", text, re.MULTILINE):
-        key = match.group(1)
-        content = match.group(2).strip()
-        footnote_defs[key] = content
-        # Rimuovi la definizione dal testo
-        text_cleaned = text_cleaned.replace(match.group(0), "")
-
-    # Sostituisci referenze inline con footnote
-    for key, content in footnote_defs.items():
-        text_cleaned = text_cleaned.replace(f"[^{key}]", f"\\footnote{{{content}}}")
-
-    return text_cleaned
-
-
-def _convert_blockquotes(text: str) -> str:
-    r"""Converte blockquote Markdown ``> text`` in ``\begin{quote}``."""
-    lines = text.split("\n")
-    result: list[str] = []
-    in_quote = False
-
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("> "):
-            if not in_quote:
-                result.append("\\begin{quote}")
-                in_quote = True
-            # Rimuovi il > e aggiungi il testo
-            result.append(stripped[2:])
-        elif stripped == ">" and in_quote:
-            result.append("")  # Riga vuota nel blockquote
-        else:
-            if in_quote:
-                result.append("\\end{quote}")
-                in_quote = False
-            result.append(line)
-
-    if in_quote:
-        result.append("\\end{quote}")
-
-    return "\n".join(result)
-
-
-def _convert_images(text: str) -> str:
-    r"""Converte immagini Markdown ``![alt](path)`` in ``\includegraphics``.
-
-    Genera un ambiente ``figure`` con caption dall'alt text.
-    """
-    def _img_replacer(match: re.Match) -> str:
-        alt = match.group(1)
-        path = match.group(2)
-        # Rimuovi estensione per label
-        label = re.sub(r"[^a-zA-Z0-9]", "_", alt.lower())[:30]
-        return (
-            f"\\begin{{figure}}[htbp]\n"
-            f"  \\centering\n"
-            f"  \\includegraphics[width=0.8\\textwidth]{{{path}}}\n"
-            f"  \\caption{{{alt}}}\n"
-            f"  \\label{{fig:{label}}}\n"
-            f"\\end{{figure}}"
-        )
-
-    # Regex gestisce anche [] annidati nell'alt text (es. ![Figure from [key]](path))
-    return re.sub(r"!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(([^)]+)\)", _img_replacer, text)
-
-
-def _strip_title_and_shift_headings(md_content: str) -> str:
-    """Rimuove il primo heading ``#`` (titolo) e promuove i livelli.
-
-    In un survey Markdown il ``#`` è il titolo (già in ``\\title{}``),
-    ``##`` sono le sezioni principali, ecc. Dopo la rimozione del titolo,
-    i livelli vengono scalati: ``##`` → ``#``, ``###`` → ``##``, ``####`` → ``###``.
-    """
-    lines = md_content.split("\n")
-    result: list[str] = []
-    title_removed = False
-
-    for line in lines:
-        # Rimuovi il primo heading di livello 1
-        if not title_removed and re.match(r"^#\s+", line) and not line.startswith("##"):
-            title_removed = True
-            continue  # skip la riga del titolo
-
-        # Promuovi i livelli solo se abbiamo rimosso il titolo
-        if title_removed:
-            heading_match = re.match(r"^(#{2,5})\s+(.*)", line)
-            if heading_match:
-                hashes = heading_match.group(1)
-                text = heading_match.group(2)
-                new_level = len(hashes) - 1  # ## → #, ### → ##, ecc.
-                line = "#" * new_level + " " + text
-
-        result.append(line)
-
-    return "\n".join(result)
-
-
-def _clean_double_blank_lines(text: str) -> str:
-    """Rimuove triple+ righe vuote consecutive, lasciandone al massimo due."""
-    return re.sub(r"\n{3,}", "\n\n", text)
-
-
-# ============================================================================
-# Pipeline di conversione principale
-# ============================================================================
-
-def _convert_body(md_content: str) -> str:
-    """Applica la pipeline completa di conversione Markdown → LaTeX sul body.
-
-    L'ordine delle conversioni è importante:
-    1. Code blocks (proteggi dal processing successivo)
-    2. Immagini (prima dei link per non confondere ``![]()`` con ``[]()`` )
-    3. URL / link
-    4. Tabelle
-    5. Citazioni ``[key]`` → ``\\cite{key}``
-    6. Heading
-    7. Formattazione inline (bold, italic, code)
-    8. Elenchi
-    9. Blockquote
-    10. Footnote
-    11. Regole orizzontali
-    12. Pulizia finale
-    """
-    text = md_content
-
-    # 1. Proteggi code blocks (li convertiamo e poi sono immuni)
-    text = _convert_code_blocks(text)
-
-    # 2. Immagini (prima dei link)
-    text = _convert_images(text)
-
-    # 3. URL e link Markdown
-    text = _convert_urls(text)
-
-    # 4. Tabelle
-    text = _convert_tables(text)
-
-    # 5. Citazioni [bibtex_key] → \cite{bibtex_key}
-    text = _convert_citations(text)
-
-    # 6. Heading
-    text = _convert_headings(text)
-
-    # 7. Formattazione inline
-    text = _convert_bold_italic(text)
-
-    # 8. Elenchi
-    text = _convert_lists(text)
-
-    # 9. Blockquote
-    text = _convert_blockquotes(text)
-
-    # 10. Footnote
-    text = _convert_footnotes(text)
-
-    # 11. Regole orizzontali
-    text = _convert_horizontal_rules(text)
-
-    # 12. Rimuovi sezioni duplicate (vecchi residui da checkpoint precedenti)
-    text = _deduplicate_sections(text)
-
-    # 13. Pulizia
-    text = _clean_double_blank_lines(text)
-
-    return text
-
-
-def _deduplicate_sections(text: str) -> str:
-    r"""Rimuove sezioni duplicate e heading ridondanti.
-
-    Gestisce tre casi:
-    1. ``\section{X}`` duplicata → tiene la versione con più contenuto
-    2. ``\section{X}`` seguita da ``\subsection{X}`` (stesso titolo) → rimuove la subsection
-    3. ``\subsection{X}`` duplicata consecutiva → rimuove la seconda
-    """
-    lines = text.split("\n")
-    section_pat = re.compile(r"^\\(section|subsection|subsubsection)\{(.+)\}\s*$")
-
-    # --- Pass 1: Remove \subsection{X} that immediately follows \section{X} with same title ---
-    # Also handles \section{X} followed by \section{X} (same level consecutive dup)
-    lines_to_remove: set[int] = set()
-    i = 0
-    while i < len(lines):
-        m1 = section_pat.match(lines[i])
-        if m1:
-            # Look ahead past blank lines for next heading
-            for j in range(i + 1, min(i + 5, len(lines))):
-                if lines[j].strip() == "":
-                    continue
-                m2 = section_pat.match(lines[j])
-                if m2:
-                    t1 = re.sub(r"^\d+\.\s*", "", m1.group(2)).strip().lower()
-                    t2 = re.sub(r"^\d+\.\s*", "", m2.group(2)).strip().lower()
-                    if t1 == t2:
-                        lvl1, lvl2 = m1.group(1), m2.group(1)
-                        if lvl1 == "section" and lvl2 == "subsection":
-                            # \section{X} + \subsection{X} → remove subsection
-                            lines_to_remove.add(j)
-                        elif lvl1 == lvl2:
-                            # Same level consecutive dup → remove the first (empty) one
-                            lines_to_remove.add(i)
-                break  # stop at first non-blank line
-        i += 1
-
-    if lines_to_remove:
-        lines = [line for idx, line in enumerate(lines) if idx not in lines_to_remove]
-
-    # --- Pass 2: Deduplicate \section{} by title, keeping longest version ---
-    section_spans: list[tuple[int, int, str, str]] = []  # (start, end, level, title)
-    for i, line in enumerate(lines):
-        m = section_pat.match(line)
-        if m and m.group(1) == "section":
-            section_spans.append((i, -1, m.group(1), m.group(2)))
-
-    if not section_spans:
-        return "\n".join(lines)
-
-    for idx in range(len(section_spans)):
-        if idx + 1 < len(section_spans):
-            section_spans[idx] = (*section_spans[idx][:1], section_spans[idx + 1][0], *section_spans[idx][2:])
-        else:
-            section_spans[idx] = (*section_spans[idx][:1], len(lines), *section_spans[idx][2:])
-
-    from collections import defaultdict
-    title_groups: dict[str, list[tuple[int, int, str, str]]] = defaultdict(list)
-    for span in section_spans:
-        title_groups[span[3]].append(span)
-
-    lines_to_remove2: set[int] = set()
-    # Collect figure environments from removed spans to transplant into kept span
-    figures_to_transplant: dict[str, list[str]] = {}  # title → list of figure blocks
-    fig_env_re = re.compile(r"\\begin\{figure\}.*?\\end\{figure\}", re.DOTALL)
-
-    for title, spans in title_groups.items():
-        if len(spans) <= 1:
-            continue
-        best = max(spans, key=lambda s: sum(len(lines[i]) for i in range(s[0], s[1])))
-        for span in spans:
-            if span is not best:
-                # Extract figure environments before removing
-                removed_text = "\n".join(lines[span[0]:span[1]])
-                figs_in_removed = fig_env_re.findall(removed_text)
-                if figs_in_removed:
-                    figures_to_transplant.setdefault(title, []).extend(figs_in_removed)
-                for i in range(span[0], span[1]):
-                    lines_to_remove2.add(i)
-
-    if lines_to_remove2:
-        lines = [line for i, line in enumerate(lines) if i not in lines_to_remove2]
-
-    # Transplant rescued figures into the kept section (after the heading line)
-    if figures_to_transplant:
-        result_lines = []
-        for line in lines:
-            result_lines.append(line)
-            m = section_pat.match(line)
-            if m and m.group(1) == "section" and m.group(2) in figures_to_transplant:
-                title_key = m.group(2)
-                for fig_block in figures_to_transplant.pop(title_key):
-                    result_lines.append("")
-                    result_lines.append(fig_block)
-                    result_lines.append("")
-        lines = result_lines
-
-    return "\n".join(lines)
-
-
-def _copy_referenced_figures(latex_content: str, output_dir: Path) -> None:
-    r"""Copia i file delle figure referenziate nel LaTeX nella directory di output.
-
-    Cerca tutti i ``\includegraphics{...}`` nel LaTeX e, per ogni path,
-    cerca il file sorgente in posizioni comuni e lo copia nella directory
-    di output preservando la struttura relativa (es. ``generated_figures/fig.png``
-    viene copiato in ``output_dir/generated_figures/fig.png``).
-    """
-    import shutil
-
-    paths = re.findall(r"\\includegraphics[^{]*\{([^}]+)\}", latex_content)
-    if not paths:
-        return
-
-    copied = 0
-
-    for rel_path in paths:
-        # Destination preserves the relative path structure
-        dst = output_dir / rel_path
-        if dst.exists():
-            continue
-
-        filename = Path(rel_path).name
-        dst.parent.mkdir(parents=True, exist_ok=True)
-
-        # Search for the source file in common locations
-        for candidate in [
-            Path("output") / rel_path,
-            Path("output/figures") / filename,
-            Path("output/generated_figures") / filename,
-            Path(rel_path),
-        ]:
-            if candidate.exists() and candidate.is_file():
-                shutil.copy2(candidate, dst)
-                copied += 1
-                break
-
-    if copied:
-        logger.info("Figure copiate in %s: %d file", output_dir, copied)
-
-
-def _extract_title_from_md(md_content: str) -> str:
-    """Estrae il titolo dal primo heading ``#`` del Markdown."""
-    match = re.search(r"^#\s+(.+)$", md_content, re.MULTILINE)
-    if match:
-        return match.group(1).strip()
-    # Fallback: prima riga non vuota
-    for line in md_content.split("\n"):
-        stripped = line.strip()
-        if stripped:
-            return stripped[:200]
-    return "Untitled Survey"
-
-
-def _extract_abstract_from_md(md_content: str) -> str | None:
-    """Estrae l'abstract dal Markdown se presente come sezione."""
-    match = re.search(
-        r"^##?\s+Abstract\s*\n(.*?)(?=^##?\s+|\Z)",
-        md_content,
-        re.MULTILINE | re.DOTALL | re.IGNORECASE,
-    )
-    if match:
-        abstract = match.group(1).strip()
-        # A horizontal separator often delimits the abstract from front matter;
-        # keeping it inside the narrower abstract environment creates an
-        # overfull rule. It is presentation markup, not abstract prose.
-        abstract = re.sub(r"\n\s*(?:-{3,}|\*{3,}|_{3,})\s*$", "", abstract)
-        return abstract.strip()
-    return None
-
-
-# ============================================================================
-# API Pubblica
-# ============================================================================
-
-def markdown_to_latex(
-    md_content: str,
-    *,
-    template: str = "acl",
-    bib_file: str = "references",
-    title: str | None = None,
-    author: str = "",
-    date: str | None = None,
-) -> str:
-    """Converte contenuto Markdown in un documento LaTeX completo.
-
-    Parameters
-    ----------
-    md_content : str
-        Il contenuto Markdown del survey.
-    template : str
-        Template LaTeX da usare: ``"acl"``, ``"ieeetran"``, ``"plain"``.
-    bib_file : str
-        Nome del file ``.bib`` (senza estensione) da includere nella bibliografia.
-    title : str | None
-        Titolo del documento. Se ``None``, viene estratto dal primo heading.
-    author : str
-        Nome dell'autore.
-    date : str | None
-        Data del documento. Se ``None``, usa la data odierna.
-
-    Returns
-    -------
-    str
-        Il documento LaTeX completo, pronto per la compilazione.
+    ``bib_file``: il nome del ``.bib``, anche senza estensione; ``bib``: che cosa c'è dentro.
+    ``title``: al posto di quello del survey.
     """
     if template not in _TEMPLATES:
-        raise ValueError(
-            f"Template '{template}' non supportato. Usa uno di: {list(_TEMPLATES.keys())}"
-        )
+        raise ValueError(f"Template '{template}' non supportato. Usa uno di: {list(_TEMPLATES)}")
+    text = _BRACKETS.sub(_cite, _hide(md_content))
+    # Una citazione non va a capo da sola
+    text = re.sub(rf"(?<=[^\s|]) (?={_tex(chr(92) + 'cite')})", _tex("~"), text)
 
-    # Estrai titolo se non fornito
-    if title is None:
-        title = _extract_title_from_md(md_content)
+    # La data che il survey porta sotto il titolo; un testo che non ne ha prende quella di oggi
+    dated = _DATED.search(text)
+    date = dated[2] if dated else f"{datetime.now():%B %Y}"
+    text = _DATED.sub(r"\1\n", text)
+    # Il titolo va nel frontespizio, e le sezioni salgono di un livello
+    if heading := re.search(r"(?m)^#[ \t]+(\S.*)$", text):
+        text = text[:heading.start()] + re.sub(r"(?m)^ {0,3}#(?=#+\s)", "", text[heading.end():])
+        title = heading[1] if title is None else title
+    level = r"#" if heading else r"##?"
+    # In LaTeX le sezioni si numerano da sole e l'indice si fa da sé; il rimando al .bib non serve
+    text = re.sub(r"(?m)^#+ Table of Contents\n(?:\s*(?:-|\d+\.) \[.*\]\(#.*(?:\n|\Z))*", "", text)
+    text = re.sub(r"(?m)^#+ References\n+\*See [^\n]*\*\s*\Z", "", text)
+    text = re.sub(
+        rf"(?msi)^{level}[ \t]+Abstract[ \t]*\n\s*(\S.*?)(?:\n\s*[-*_]{{3,}}\s*)?(?=^{level}\s|\Z)",
+        lambda found: "\n".join(["", _tex("\\begin{abstract}"), _untitled(found[1].strip()),
+                                 _tex("\\end{abstract}"), "", ""]), _footnotes(text), count=1)
 
-    # Data di default
-    if date is None:
-        date = datetime.now().strftime("%B %Y")
-
-    # Rimuovi estensione .bib se presente
-    if bib_file.endswith(".bib"):
-        bib_file = bib_file[:-4]
-
-    # Strip titolo e promuovi heading levels (## → #, ### → ##, ecc.)
-    body_md = _strip_title_and_shift_headings(md_content)
-
-    # Converti body
-    body = _convert_body(body_md)
-
-    # Gestione abstract per ACL/IEEE (lo estraggiamo e lo inseriamo come \begin{abstract})
-    abstract = _extract_abstract_from_md(md_content)
-    if abstract:
-        abstract_latex = _convert_body(abstract)
-        # Rimuovi la sezione abstract dal body (già estratta)
-        # Potrebbe essere \section{Abstract} o \subsection{Abstract}
-        body = re.sub(
-            r"\\(?:sub)*section\{Abstract\}.*?(?=\\(?:sub)*section\{|\Z)",
-            "",
-            body,
-            count=1,
-            flags=re.DOTALL | re.IGNORECASE,
-        )
-        # Inserisci abstract come ambiente LaTeX all'inizio
-        body = f"\\begin{{abstract}}\n{abstract_latex}\n\\end{{abstract}}\n\n{body}"
-
-    # Applica template
-    latex_doc = _TEMPLATES[template].format(
-        title=title,
-        author=author,
-        date=date,
-        bibfile=bib_file,
-        body=body,
-    )
-
-    return latex_doc
+    title = _inline(settings.title if title is None else title, _label)
+    start, style = _TEMPLATES[template]
+    body = _printed(_blocks(_numbered(text), template in _TWO_COLUMNS))
+    if template not in _TWO_COLUMNS and len(re.findall(r"(?m)^\\(?:sub)?section\{", body)) > _MANY:
+        abstract, end, rest = body.rpartition("\\end{abstract}\n")
+        body = f"{abstract}{end}\n\\tableofcontents\n\\clearpage\n\n{rest}"
+    return _DOCUMENT.format(
+        start=start, style=style, bibfile=bib_file.removesuffix(".bib"), date=date,
+        title=_printed(title), author=_printed(author),
+        body=re.sub(r"\n{3,}", "\n\n", body).strip(), declared=_declared(bib))
 
 
-def export_latex(
-    md_content: str,
-    output_path: str | Path | None = None,
-    *,
-    bib_file: str = "references",
-    template: str | None = None,
-    title: str | None = None,
-    author: str = "",
-    date: str | None = None,
-    copy_bib: bool = False,
-    bib_source_path: str | Path | None = None,
-    strict_citations: bool = False,
-) -> Path:
-    """Converte Markdown in LaTeX e salva su file.
+# ============================================================================
+# Testo e LaTeX: ogni carattere una volta sola
+# ============================================================================
 
-    Parameters
-    ----------
-    md_content : str
-        Contenuto Markdown del survey.
-    output_path : str | Path | None
-        Percorso del file ``.tex`` di output. Se ``None``, usa
-        ``output/survey.tex`` (da ``config.yaml``).
-    bib_file : str
-        Nome del file ``.bib`` per ``\\bibliography{}``.
-    template : str | None
-        Template LaTeX. Se ``None``, usa il valore da ``config.yaml``.
-    title : str | None
-        Titolo del documento.
-    author : str
-        Autore.
-    date : str | None
-        Data.
-    copy_bib : bool
-        Se ``True``, copia il file ``.bib`` nella stessa directory del ``.tex``.
-    bib_source_path : str | Path | None
-        Percorso del file ``.bib`` sorgente da copiare (se ``copy_bib=True``).
-    strict_citations : bool
-        Se True, blocca l'export quando testo, BibTeX e manifest DBLP non
-        concordano. I flussi finali della pipeline lo impostano sempre.
-
-    Returns
-    -------
-    Path
-        Percorso del file ``.tex`` scritto.
-    """
-    import shutil
-
-    start_time = time.monotonic()
-
-    # Default da config
-    if template is None:
-        template = settings.output.latex_template
-    if output_path is None:
-        output_path = Path(settings.output.base_dir) / "survey.tex"
-
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    logger.info("Export LaTeX: template=%s, output=%s", template, output_path)
-
-    # Converti
-    latex_content = markdown_to_latex(
-        md_content,
-        template=template,
-        bib_file=bib_file,
-        title=title,
-        author=author,
-        date=date,
-    )
-
-    # Determina il .bib definitivo per validazione citazioni.
-    # Usa bib_source_path (se fornito), altrimenti cerca il master .bib
-    # nella directory di output e nella directory base.
-    bib_for_validation = bib_source_path
-    if bib_for_validation is None:
-        # Normalizza bib_file (può arrivare con o senza .bib)
-        _bib_stem = Path(bib_file).stem if bib_file else "references"
-        candidates = [
-            output_path.parent / f"{_bib_stem}.bib",
-            output_path.parent / "references_final.bib",
-            output_path.parent / "references.bib",
-            Path(settings.output.base_dir) / "references_final.bib",
-            Path(settings.output.base_dir) / "references.bib",
-        ]
-        for candidate in candidates:
-            if candidate.exists():
-                bib_for_validation = candidate
-                break
-
-    bib_keys = _load_bib_keys(bib_for_validation)
-
-    if strict_citations:
-        try:
-            integrity_report = validate_citation_integrity(
-                md_content,
-                bib_for_validation,
-                require_dblp=settings.citability.require_dblp,
-            )
-        except CitationIntegrityError as exc:
-            report_path = output_path.parent / "citation_integrity_report.json"
-            report_path.write_text(
-                json.dumps(exc.report, ensure_ascii=False, indent=2, sort_keys=True),
-                encoding="utf-8",
-            )
-            logger.error("%s Report: %s", exc, report_path)
-            raise
-        report_path = output_path.parent / "citation_integrity_report.json"
-        report_path.write_text(
-            json.dumps(integrity_report, ensure_ascii=False, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
-        logger.info(
-            "Citation integrity PASS: %d fonti DBLP verificate",
-            len(integrity_report["cited_keys"]),
-        )
-
-    # Sanitizza solo aspetti tipografici; le citazioni non vengono mai rimosse.
-    latex_content = _sanitize_latex(latex_content, bib_keys=bib_keys)
-    if bib_keys is not None:
-        logger.info("Sanitizzazione LaTeX completata (%d chiavi .bib caricate)", len(bib_keys))
-    else:
-        logger.info("Sanitizzazione LaTeX completata (nessun .bib per validazione citazioni)")
-
-    # Copia i file delle figure referenziate nella directory di output
-    _copy_referenced_figures(latex_content, output_path.parent)
-
-    # Rimuovi figure environments che referenziano file inesistenti
-    def _remove_missing_figures(content: str, base_dir: Path) -> str:
-        def _check_fig(m: re.Match) -> str:
-            fig_path = re.search(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}", m.group(0))
-            if fig_path:
-                rel = fig_path.group(1)
-                full = base_dir / rel
-                if not full.exists():
-                    resolved = (base_dir / rel).resolve()
-                    if not resolved.exists():
-                        logger.warning("Rimossa figura con file mancante: %s", rel)
-                        return ""
-            return m.group(0)
-        return re.sub(
-            r"\\begin\{figure\}.*?\\end\{figure\}",
-            _check_fig,
-            content,
-            flags=re.DOTALL,
-        )
-
-    latex_content = _remove_missing_figures(latex_content, output_path.parent)
-
-    # Scrivi file
-    output_path.write_text(latex_content, encoding="utf-8")
-    logger.info("File .tex scritto: %s (%d bytes)", output_path, len(latex_content))
-
-    # Copia .bib se richiesto
-    if copy_bib and bib_source_path:
-        bib_source = Path(bib_source_path)
-        if bib_source.exists():
-            bib_dest = output_path.parent / f"{bib_file}.bib"
-            if bib_dest.exists() and bib_source.resolve() == bib_dest.resolve():
-                logger.debug("File .bib sorgente e destinazione coincidono, skip copia")
-            else:
-                shutil.copy2(bib_source, bib_dest)
-                logger.info("File .bib copiato: %s → %s", bib_source, bib_dest)
-        else:
-            print_warning(f"File .bib sorgente non trovato: {bib_source}")
-
-    elapsed = time.monotonic() - start_time
-    print_success(f"Export LaTeX completato in {elapsed:.1f}s → {output_path}")
-
-    return output_path
+_HIDDEN = {code: 0xF0000 + code for code in range(128)}
 
 
-def export_latex_from_state(
-    state: dict,
-    output_dir: str | Path | None = None,
-    *,
-    template: str | None = None,
-    bib_file: str = "references",
-    author: str = "",
-    copy_bib: bool = True,
-    master_bib_path: str | Path | None = None,
-    strict_citations: bool = False,
-) -> Path | None:
-    """Esporta il survey da un ``SurveyState`` completato.
+def _tex(latex: str) -> str:
+    """Del LaTeX in un piano privato di Unicode: le regole del Markdown non lo vedono, e
+    ``_printed`` lo riporta com'era mentre protegge il resto."""
+    return latex.translate(_HIDDEN)
 
-    Estrae ``final_paper`` dallo stato, lo converte in LaTeX e lo salva
-    nella directory di output.
 
-    Parameters
-    ----------
-    state : dict
-        Lo ``SurveyState`` contenente ``final_paper``.
-    output_dir : str | Path | None
-        Directory di output. Se ``None``, usa la directory della versione
-        corrente dallo stato.
-    template : str | None
-        Template LaTeX.
-    bib_file : str
-        Nome file ``.bib``.
-    author : str
-        Autore.
-    copy_bib : bool
-        Se copiare il .bib nella directory di output.
-    master_bib_path : str | Path | None
-        Percorso del .bib sorgente.
+def _printed(text: str) -> str:
+    """Il LaTeX di un testo che può averne già (``_tex``)."""
+    text = unicodedata.normalize("NFC", text)
+    # Una parola senza fine (una chiave, un payload) uscirebbe dalla pagina
+    text = re.sub(r"[!-~]{30}(?=[!-~])", lambda found: found[0] + _tex("\\allowbreak{}"), text)
+    # Segni che LaTeX leggerebbe come uno solo: «--», «''», «<<»
+    text = re.sub(r"['‘’“”](?=['‘’“”])|[-–—](?=[-–—])|([<>,])(?=\1)|[?!](?=[‘“])",
+                  lambda found: found[0] + _tex("{}"), text)
+    text = re.sub(r"(\w)([\u0300-\u036f])", lambda found: _tex(_accented(*found.groups())), text)
+    return "".join(chr(ord(c) - 0xF0000) if c >= "\U000F0000" else _char(c) for c in text)
 
-    Returns
-    -------
-    Path | None
-        Percorso del file .tex, o ``None`` se ``final_paper`` è vuoto.
-    """
-    final_paper = state.get("final_paper", "")
-    if not final_paper or not final_paper.strip():
-        print_warning("Nessun paper finale trovato nello stato. Export annullato.")
+
+def _table_of(pairs: str) -> dict[str, str]:
+    return {pair[0]: pair[1:] for pair in pairs.split()}
+
+
+# Un carattere, e come si scrive nel testo
+_WRITTEN = _table_of(r"""
+    &\& %\% $\$ #\# _\_ {\{ }\} ~\textasciitilde{} ^\textasciicircum{} \\textbackslash{}
+    `\textasciigrave{} [{[} ]{]} *{*} ’' ‘` “`` ”'' ´' „\quotedblbase{} ‚\quotesinglbase{}
+    «\guillemotleft{} »\guillemotright{} ‹\guilsinglleft{} ›\guilsinglright{} ‐- ‒-- –-- —--- ―---
+    …\ldots{} •\textbullet{} ·\textperiodcentered{} §\S{} ¶\P{} †\dag{} ‡\ddag{} ©\copyright{}
+    ®\textregistered{} €\texteuro{} £\pounds{} ¥\textyen{} ¢\textcent{} °\textdegree{}
+    ‰\textperthousand{} ¡\textexclamdown{} ¿\textquestiondown{} ß\ss{} æ\ae{} Æ\AE{} œ\oe{} Œ\OE{}
+    ø\o{} Ø\O{} ł\l{} Ł\L{} đ\dj{} Đ\DJ{} ð\dh{} Ð\DH{} þ\th{} Þ\TH{} ı\i{} ⁄/""")
+# In una formula
+_SYMBOLS = _table_of(r"""
+    α\alpha β\beta γ\gamma δ\delta ε\varepsilon ϵ\epsilon ζ\zeta η\eta θ\theta ι\iota κ\kappa
+    λ\lambda μ\mu ν\nu ξ\xi π\pi ρ\rho σ\sigma ς\varsigma τ\tau υ\upsilon φ\varphi ϕ\phi χ\chi ψ\psi
+    ω\omega Γ\Gamma Δ\Delta ∆\Delta Θ\Theta Λ\Lambda Ξ\Xi Π\Pi Σ\Sigma Υ\Upsilon Φ\Phi Ψ\Psi Ω\Omega
+    −- ±\pm ∓\mp ×\times ÷\div ⋅\cdot ∙\cdot ∗* ∘\circ ⊕\oplus ⊗\otimes ⊙\odot √\surd ∞\infty
+    ∂\partial ∇\nabla ∑\sum ∏\prod ∫\int ℓ\ell ′\prime ∅\emptyset ≠\neq ≤\leq ≥\geq ⩽\leqslant
+    ⩾\geqslant ≪\ll ≫\gg ≲\lesssim ≳\gtrsim ≈\approx ≃\simeq ≅\cong ≡\equiv ∼\sim ∝\propto ≔:= ∣\mid
+    ∥\parallel ‖\Vert ⊥\perp ⊤\top ⊨\models ∈\in ∉\notin ⊂\subset ⊃\supset ⊆\subseteq ⊇\supseteq
+    ∪\cup ∩\cap ∖\setminus ∧\wedge ∨\vee ¬\neg ∀\forall ∃\exists ←\leftarrow →\rightarrow ↑\uparrow
+    ↓\downarrow ↔\leftrightarrow ⇐\Leftarrow ⇒\Rightarrow ⇔\Leftrightarrow ↦\mapsto ↗\nearrow
+    ↘\searrow ⟹\Longrightarrow ⟨\langle ⟩\rangle ⌈\lceil ⌉\rceil ⌊\lfloor ⌋\rfloor ⋯\cdots
+    ✓\checkmark ✔\checkmark ✅\checkmark ✗\times ✘\times ✕\times ❌\times ★\bigstar ●\bullet ○\circ
+    ◦\circ ■\blacksquare □\square ℝ\mathbb{R} ℕ\mathbb{N} ℤ\mathbb{Z} ℚ\mathbb{Q} ℂ\mathbb{C}
+    𝔼\mathbb{E}""")
+_ACCENTS = dict(zip("\u0300\u0301\u0302\u0303\u0304\u0306\u0307\u0308\u030a\u030b\u030c\u0323\u0327"
+                    "\u0328\u0331", "`'^~=u.\"rHvdckb"))
+
+
+def _accented(letter: str, accent: str) -> str:
+    if accent not in _ACCENTS:
+        return _char(letter) + _char(accent)
+    return f"\\{_ACCENTS[accent]}{{{_char(letter)}}}"
+
+
+@cache
+def _char(c: str) -> str:
+    """Un carattere del testo, in ASCII. Uno che i font di LaTeX non hanno (un'emoji, un ideogramma)
+    esce col suo codice: ``[U+6F22]``."""
+    if c in _WRITTEN or c.isascii() and (c.isprintable() or c in "\n\t"):
+        return _WRITTEN.get(c, c)
+    if c in _SYMBOLS:
+        return f"${_SYMBOLS[c]}$"
+    kind, *codes = unicodedata.decomposition(c).split() or [""]
+    if codes and kind[0] != "<":  # una lettera, e il suo accento
+        return _accented(chr(int(kind, 16)), chr(int(codes[0], 16)))
+    if codes:
+        frame = {"<super>": r"\textsuperscript{%s}", "<sub>": r"\textsubscript{%s}",
+                 "<fraction>": " %s"}.get(kind, "%s")
+        return frame % "".join(_char(chr(int(code, 16))) for code in codes)
+    category = unicodedata.category(c)
+    if category[0] in "ZC" or "\ufe00" <= c <= "\ufe0f":  # non si vede neanche nel Markdown
+        return " " if category[0] == "Z" else ""
+    logger.warning("Il LaTeX non ha «%s»: al suo posto c'è il codice, U+%04X", c, ord(c))
+    return f"{{[}}U+{ord(c):04X}{{]}}"
+
+
+# XeTeX e LuaTeX (e tectonic, che è XeTeX) non hanno ``\DeclareUnicodeCharacter``, e il font
+# lascerebbe un vuoto: lì il carattere diventa un comando.
+_DECLARED = (
+    r"\ifdefined\DeclareUnicodeCharacter\DeclareUnicodeCharacter{%(code)s}{%(said)s}\else"
+    r'\catcode"%(code)s=13\begingroup\lccode`\~="%(code)s\lowercase{\endgroup\protected\def~}'
+    r"{%(said)s}\fi")
+
+
+def _declared(bib: str) -> str:
+    """Le stesse scritture per i caratteri del ``.bib``, che BibTeX copia come sono."""
+    return "".join(_DECLARED % {"code": f"{ord(c):04X}", "said": _printed(c)} + "\n"
+                   for c in sorted(set(bib)) if not c.isascii())
+
+
+# ============================================================================
+# Ciò che non si converte: codice, formule, caratteri con «\»
+# ============================================================================
+
+# A capo, ma nello stesso capoverso
+_ON = r"\n(?![\s|>\#*+-]|\d+[.)]\s)"
+_OPAQUE = re.compile(rf"""(?mx)
+    <!--[\s\S]*?--> | <br\s*/?>
+    | ^[ \t]* (?P<fence>```+|~~~+) [^\n`]* \n (?P<block>[\s\S]*?) (?:^[ \t]*(?P=fence)[ \t]*$|\Z)
+    | (?<!`)(?P<ticks>`+)(?!`) (?P<code>(?:.|{_ON})+?) (?<!`)(?P=ticks)(?!`)
+    | ^[ \t]* \$\$ (?P<display>(?:(?!\$\$|\n\s*\n)[\s\S])+) \$\$ [ \t]*$
+    # Come pandoc: niente spazi accanto ai «$», e dopo quello che chiude niente cifre
+    | (?P<dollars>\$\$?)(?=[^\s$]) (?P<formula>(?:\\.|[^\\$`\n]|{_ON})+?) (?<!\s)(?P=dollars)(?!\d)
+    | \\(?P<escaped>[!-/:-@\[-`{{-~])""")
+
+
+def _hide(text: str) -> str:
+    """``text`` con codice, formule e caratteri protetti già in LaTeX (``_tex``)."""
+    return _OPAQUE.sub(_hidden, re.sub(r"[\U000F0000-\U0010FFFF]", "\ufffd", text))
+
+
+def _hidden(found: re.Match[str]) -> str:
+    if found["fence"]:
+        lines = [f"\\mbox{{}}{_code(line)}" for line in found["block"].rstrip("\n").split("\n")]
+        return _tex("\\begin{flushleft}\\ttfamily\\small\n" + "\\\\\n".join(lines)
+                    + "\n\\end{flushleft}")
+    if found["code"]:
+        return _tex(f"\\texttt{{{_code(found['code'].strip())}}}")
+    if content := found["display"] or found["formula"]:
+        if (latex := _formula(content.strip())) is None:  # sono dollari
+            return "$" + _hide(found[0][1:])
+        return _tex(f"\\[{latex}\\]" if found["display"] else f"${latex}$")
+    return _tex(_char(found["escaped"])) if found["escaped"] else " "
+
+
+def _code(line: str) -> str:
+    """Con gli spazi e gli apici com'erano. Non ``verbatim``, che non va a capo e vuole solo i
+    caratteri del font."""
+    line = re.sub(r"^ | (?= )", _tex("~"), line.expandtabs(4))
+    return _printed(line.replace("'", _tex("\\textquotesingle{}")))
+
+
+def _formula(content: str) -> Optional[str]:
+    """La formula in LaTeX, o None se LaTeX non la leggerebbe (graffe spaiate, «a_b_c») o se prende
+    in mezzo una citazione: allora è testo fra due dollari."""
+    rest, before = re.sub(r"'+", "^x", re.sub(r"\\(?:[A-Za-z]+|.)", "x", content)), ""
+    while rest != before:  # le graffe, da quelle più interne
+        if re.search(r"([_^])\s*[^\s{}]\s*(?:[_^]\s*[^\s{}]\s*)?\1|[_^]\s*(?:[_^}]|$)|_\d{4}_",
+                     rest):
+            return None
+        before, rest = rest, re.sub(r"\{[^{}]*\}", "x", rest)
+    if re.search(r"[{}]", rest):
         return None
-
-    # Determina output dir
-    if output_dir is None:
-        version_info = state.get("version_info")
-        if version_info and isinstance(version_info, dict):
-            ver_dir = version_info.get("output_dir")
-            if ver_dir:
-                output_dir = ver_dir
-        if output_dir is None:
-            output_dir = Path(settings.output.base_dir) / "latest"
-
-    output_dir = Path(output_dir)
-    output_path = output_dir / "survey.tex"
-
-    # Titolo dalla versione o dal paper
-    title = None
-    version_info = state.get("version_info")
-    if version_info and isinstance(version_info, dict):
-        title = version_info.get("title")
-
-    # Bib source — preferisci references_final.bib (generato da bibliography_generator)
-    if master_bib_path is None:
-        base = Path(settings.output.base_dir)
-        candidates = [
-            base / "references_final.bib",
-            output_dir / f"{bib_file}.bib",
-            base / "references.bib",
-        ]
-        for candidate in candidates:
-            if candidate.exists():
-                master_bib_path = candidate
-                break
-
-    return export_latex(
-        md_content=final_paper,
-        output_path=output_path,
-        bib_file=bib_file,
-        template=template,
-        title=title,
-        author=author,
-        copy_bib=copy_bib,
-        bib_source_path=master_bib_path,
-        strict_citations=strict_citations,
-    )
+    # In «\[ \]» ``align`` non può stare, ``aligned`` sì; e solo dentro un ambiente «&» allinea
+    content = re.sub(r"(\\(?:begin|end)\{(?:align|gather))\*?\}", r"\1ed}", content)
+    content = re.sub(r"(?<!\\)[%#]" if "\\begin" in content else r"(?<!\\)[%#&]", r"\\\g<0>",
+                     content)
+    return "".join(c if c.isascii() else f"{_SYMBOLS[c]} " if c in _SYMBOLS
+                   else f"\\text{{{_char(c)}}}" for c in content)
 
 
-def get_export_stats(latex_content: str) -> dict[str, Any]:
-    """Statistiche sul documento LaTeX generato.
+_TARGET = r"<?([^\s<>()\U000F0000-\U0010FFFF]*(?:\([^\s()]*\)[^\s<>()\U000F0000-\U0010FFFF]*)*)>?"
+_LINK = re.compile(rf"""(!?)\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\({_TARGET}(?:\s+"[^"]*")?\)|"""
+                   r"""<?(https?://(?:[^\s<>()\[\]*\U000F0000-\U0010FFFF]|\([^\s<>()]*\))+"""
+                   r"""(?<![.,;:!?'"’”_]))>?""")
 
-    Returns
-    -------
-    dict
-        Statistiche: sections, subsections, citations, tables, figures,
-        total_chars, total_lines.
+
+def _label(found: re.Match[str]) -> str:
+    return found[2] or found[3] or found[4]
+
+
+def _link(found: re.Match[str]) -> str:
+    target, label = found[3] or found[4], _label(found)
+    if found[1]:
+        return _tex(_image(target)) + (f" ({found[2]})" if found[2] else "")
+    if not re.match(r"(?:https?|ftp|mailto):", target):  # «(#sezione)»: nel .tex non c'è
+        return label
+    url = re.sub(r"[%#&]", r"\\\g<0>", quote(target, safe="%#/:?=+,;@!()'*&~_.-"))
+    if label == target and target.isascii():
+        return _tex(f"\\url{{{url}}}")
+    return _tex(f"\\href{{{url}}}{{") + label + _tex("}")
+
+
+def _image(path: str) -> str:
+    """L'immagine, o il suo nome in un riquadro se il file non c'è o LaTeX non lo sa leggere. Di un
+    SVG, che LaTeX non legge, si usa il PDF che gli sta accanto."""
+    path, wide = unquote(path), "0.8\\linewidth"
+    if path.endswith(".svg"):
+        path, wide = path.removesuffix(".svg") + ".pdf", "\\linewidth"
+    name = f"\\fbox{{{_printed(path)}}}"
+    if not re.fullmatch(r"(?ai)[\w ./+:@=,-]+\.(?:png|jpe?g|pdf)", path):
+        return name
+    graphics = (f"\\includegraphics[width={wide},height=0.85\\textheight,keepaspectratio]"
+                f"{{{path}}}")
+    return f"\\IfFileExists{{{path}}}{{{graphics}}}{{{name}}}"
+
+
+def _inline(text: str, linked: Callable[[re.Match[str]], str] = _link) -> str:
+    """Un pezzo di testo. ``_label`` per un titolo, che va anche nei segnalibri del PDF: dei link
+    vogliono solo il testo."""
+    text = _LINK.sub(linked, text)
+    for command, marks in (
+            ("textbf", r"(\*\*)(?=\S)(.+?)(?<=\S)\*\*|\b(__)(?=\S)(.+?)(?<=\S)__\b"),
+            ("textit", r"(\*)(?=\S)(.+?)(?<=\S)\*|\b(_)(?=\S)(.+?)(?<=\S)_\b")):
+        text = re.sub(marks, lambda found: (
+            _tex(f"\\{command}{{") + (found[2] or found[4]) + _tex("}")), text, flags=re.DOTALL)
+    return text
+
+
+# ============================================================================
+# Le righe: titoli, elenchi, tabelle
+# ============================================================================
+
+_KIND = re.compile(r"""(?x)\s*(?:(?P<blank>$)|(?P<rule>([-*_])(?:\s*\3){2,}\s*$)|(?P<row>\|.+\|\s*$)
+    |(?P<heading>\#{1,6}\s+\S)|(?P<quote>>)|(?P<item>(?:[-*+]|\d{1,9}[.)])\s+\S))""")
+
+
+def _numbered(text: str) -> str:
+    """Una sezione nominata nel testo porta anche il suo numero: su carta il titolo non basta."""
+    titles = dict.fromkeys(re.findall(r"(?m)^##?#?[ \t]+(.+?)[ \t#]*$", text))
+    number = {title: _tex(f"Section~\\ref{{sec:{_slug(title)}}}") for title in titles}
+    if not titles:
+        return text
+    one = "|".join(re.escape(title) for title in sorted(titles, key=len, reverse=True))
+    # Una parola sola («Methodology») può essere una parola qualsiasi
+    named = re.compile(rf"[“\"]({one})[,.]?[”\"]|(?<!\w)({one})(?![\w“”\"])")
+    return "\n".join(line if re.match(r"\s*[#|]", line) else named.sub(
+        lambda found: number[found[1]] if found[1] else
+        f"{found[0]} ({number[found[2]]})" if " " in found[2] else found[0], line)
+        for line in text.split("\n"))
+
+
+def _slug(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", _visible(title).lower()).strip("-")
+
+
+def _blocks(text: str, two_columns: bool = False) -> str:
+    lines, kinds = text.split("\n"), list[Optional[str]]()
+    for line in lines:
+        kind = found.lastgroup if (found := _KIND.match(line)) else "text"
+        if kind == "text" and kinds and kinds[-1] == "item" and line[0].isspace():
+            kind = "item"  # il seguito della voce
+        elif line.startswith("!") and _LINK.fullmatch(line.rstrip()):
+            kind = "image"
+        elif kind == "item" and kinds[-2:] == ["item", "blank"]:  # lo stesso elenco
+            kinds[-1] = "item"
+        kinds.append(kind)
+    titles = [""]  # delle sezioni e delle sottosezioni, fin qui
+
+    def headings(some: list[str]) -> str:
+        titles.extend(re.findall(r"(?m)^\s*##?\s+(.+?)(?:\s+#+)?\s*$", "\n".join(some)))
+        return _headings(some)
+
+    made: dict[Optional[str], Callable[[list[str]], str]] = {
+        "row": lambda some: _table(some, titles[-1], two_columns), "item": _list,
+        "heading": headings, "image": lambda some: _figures(some, two_columns),
+        "quote": lambda some: _quote(some, two_columns),
+        "rule": lambda _: _tex("\\par\\noindent\\rule{\\linewidth}{0.4pt}\\par")}
+    groups = groupby(zip(kinds, lines), lambda one: one[0])
+    return "\n".join(made.get(kind, lambda text: _inline("\n".join(text)))(
+        [line for _, line in group]) for kind, group in groups)
+
+
+def _headings(lines: list[str]) -> str:
+    commands = [r"\%s{" % ("sub" * level + "section") for level in range(3)] + [r"\paragraph{"] * 3
+    found = [re.match(r"\s*(#+)\s+(.+?)(?:\s+#+)?\s*$", line).groups() for line in lines]
+    return "\n".join(
+        _tex(commands[len(marks) - 1]) + _inline(title, _label) + _tex(
+            "}\\leavevmode" if len(marks) > 3 else f"}}\\label{{sec:{_slug(title)}}}")
+        for marks, title in found)
+
+
+def _untitled(text: str) -> str:
+    """Una citazione a blocchi e l'abstract non hanno sezioni: un titolo è una riga in grassetto."""
+    return re.sub(r"(?m)^[ \t]*#+[ \t]+(\S.*?)[ \t#]*$", r"\n**\1**\n", text)
+
+
+def _quote(lines: list[str], two_columns: bool) -> str:
+    text = "\n".join(re.sub(r"^\s*> ?", "", line) for line in lines)
+    return "\n".join([_tex("\\begin{quote}"), _blocks(_untitled(text), two_columns),
+                      _tex("\\end{quote}")])
+
+
+def _figures(lines: list[str], two_columns: bool) -> str:
+    """Un disegno (SVG) è largo come la pagina, anche se il testo è su due colonne."""
+    def one(found: re.Match[str]) -> str:
+        kind = "figure" + "*" * (two_columns and found[3].endswith(".svg"))
+        return (_tex(f"\\begin{{{kind}}}[htbp]\n\\centering\n{_image(found[3])}\n\\caption{{")
+                + _inline(found[2]) + _tex(f"}}\n\\end{{{kind}}}"))
+    return "\n".join(one(_LINK.match(line)) for line in lines)
+
+
+def _list(lines: list[str]) -> str:
+    """Un elenco, con quelli che ha dentro. I numeri sono quelli del testo: LaTeX ricomincerebbe da
+    1 a ogni interruzione."""
+    result, indents = [], []
+    for line in lines:
+        item = re.match(r"(\s*)([-*+]|\d+[.)])\s+(.+)", line)
+        if not item or not _KIND.match(line):
+            result.append(_inline(line.strip()))
+            continue
+        indent = len(item[1].expandtabs(4))
+        while len(indents) > 1 and indent < indents[-1]:
+            indents.pop()
+            result.append(_tex("\\end{itemize}"))
+        if not indents or indent > indents[-1] + 1 and len(indents) < 4:  # LaTeX non ne ha di più
+            indents.append(indent)
+            result.append(_tex("\\begin{itemize}"))
+        number = f"[{item[2]}]" if item[2][0].isdigit() else ""
+        result.append(_tex(f"\\item{number} ") + _inline(item[3]))
+    return "\n".join(result + [_tex("\\end{itemize}")] * len(indents))
+
+
+def _cell(text: str) -> str:
+    """Una cella è stretta: «BERT/CodeGPT/PLBART» deve poter andare a capo."""
+    return _inline(text if _LINK.search(text) or "://" in text else re.sub(
+        r"(?<=[^\W_]{3})/(?=[^\W_]{3})", "/" + _tex("\\allowbreak{}"), text))
+
+
+def _visible(text: str) -> str:
+    """Che cosa si vede di un testo: del LaTeX che ha già, solo i numeri delle citazioni."""
+    return re.sub(r"[\U000F0000-\U0010FFFF]+", lambda found: "[00]" * (
+        1 + found[0].count(_tex(","))) if _tex("\\cite") in found[0] else "", text)
+
+
+_LINE = 104  # i caratteri di una riga di tabella, larga quanto la pagina
+
+
+def _columns(rows: list[list[str]]) -> str:
+    """Le colonne di una tabella. Se ci sta, larghe quanto ciò che hanno dentro; se no ognuna
+    secondo le sue celle più lunghe, che fanno alta la riga."""
+    cells = [[_visible(cell) for cell in column] for column in zip(*rows)]
+    if sum(max(map(len, column)) + 2 for column in cells) <= _LINE:
+        return "@{}" + "l" * len(cells) + "@{}"
+    # Minimizza la somma, su tutte le celle, di (lunghezza / larghezza)^4: conta quasi solo la
+    # più alta di ogni riga. Nessuna colonna più stretta della sua parola più lunga, se si può
+    share = [sum(len(cell) ** 4 for cell in column) ** 0.2 for column in cells]
+    least = [min(30, max(map(len, " ".join(column).split()), default=1)) / _LINE
+             for column in cells]
+    widths, fixed = [part / sum(share) for part in share], set[int]()
+    while tight := {at for at, width in enumerate(widths) if width < least[at]} - fixed:
+        fixed |= tight
+        rest, free = 1 - sum(least[at] for at in fixed), sum(
+            part for at, part in enumerate(share) if at not in fixed)
+        if rest <= 0 or not free:
+            break
+        widths = [least[at] if at in fixed else rest * part / free
+                  for at, part in enumerate(share)]
+    room = rf"\dimexpr\linewidth-{2 * len(cells) - 2}\tabcolsep\relax"
+    return "@{}" + "".join(
+        rf">{{\raggedright\arraybackslash\hspace{{0pt}}}}p{{{int(1000 * width) / 1000:.3f}{room}}}"
+        for width in widths) + "@{}"
+
+
+def _table(lines: list[str], title: str, two_columns: bool) -> str:
+    """Due righe ``| … |`` di seguito, o di più. Sta dov'è nel testo, e una lunga continua nella
+    pagina dopo; su due colonne LaTeX non lo sa fare, e una lunga si divide. La didascalia dice di
+    quale sezione è (``title``)."""
+    if len(lines) < 2:
+        return _inline(lines[0])
+    rows = [[cell.strip() for cell in line.strip()[1:-1].split("|")] for line in lines]
+    if all(re.fullmatch(r":?-+:?", cell) for cell in rows[1]):
+        del rows[1]
+    width = max(map(len, rows))
+    rows = [row + [""] * (width - len(row)) for row in rows]
+    columns = _tex(f"{{{_columns(rows)}}}\n")
+    header, *written = [_tex(" & ").join(map(_cell, row)) + _tex(" \\\\\n") for row in rows]
+    header = _tex("\\toprule\n") + header + _tex("\\midrule\n")
+    small = _tex("\\footnotesize\\setlength{\\tabcolsep}{4pt}\n")
+    stripe = _tex("\\addlinespace[3pt]\n")
+
+    def caption(more: str = "", listed: str = "") -> str:
+        return (_tex(f"\\caption{listed}{{") + _inline(title, _label) + _tex(f"{more}}}")
+                if title else "")
+
+    if not two_columns:
+        end = _tex("\\\\\n" * bool(title))
+        return (_tex("{") + small + _tex("\\begin{longtable}") + columns
+                + caption() + end + header + _tex("\\endfirsthead\n")
+                + caption(" (continued)", "[]") + end + header
+                + _tex("\\endhead\n\\bottomrule\n\\endfoot\n") + stripe.join(written)
+                + _tex("\\end{longtable}}"))
+    parts, full = [list[str]()], 0
+    for row, latex in zip(rows[1:], written):
+        full += max(80, width * max(map(len, row)))  # i caratteri che ci starebbero
+        if full > 2000 and parts[-1]:
+            parts.append([])
+            full = 0
+        parts[-1].append(latex)
+    return "\n".join(
+        _tex("\\begin{table*}[htbp]\n\\centering") + small + caption(" (continued)" * bool(number))
+        + _tex("\n\\begin{tabular}") + columns + header + stripe.join(part)
+        + _tex("\\bottomrule\n\\end{tabular}\n\\end{table*}") for number, part in enumerate(parts))
+
+
+def _footnotes(text: str) -> str:
+    """``testo[^1]`` e ``[^1]: nota`` → ``\\footnote``; fra parentesi dove LaTeX non ne accetta. Una
+    nota che nessuno richiama resta dov'è."""
+    definition = re.compile(r"(?m)^\[\^([^\]\s]+)\]:[ \t]*(\S.*)$\n?")
+    notes, used, lines = dict(definition.findall(text)), set(), []
+    for line in text.split("\n"):
+        start, end = (" (", ")") if line.lstrip()[:1] in ("|", "#", "!") else (
+            _tex("\\footnote{"), _tex("}"))
+        for name in () if definition.match(line) else re.findall(r"\[\^([^\]\s]+)\]", line):
+            if name in notes:
+                line = line.replace(f"[^{name}]", start + notes[name] + end)
+                used.add(name)
+        lines.append(line)
+    return definition.sub(lambda found: "" if found[1] in used and notes[found[1]] == found[2]
+                          else found[0], "\n".join(lines))
+
+
+# ============================================================================
+# Il file
+# ============================================================================
+
+def export_latex(md_content: str, output_path: Path, *, bib: Path, template: Optional[str] = None,
+                 title: Optional[str] = None, author: str = "", strict_citations: bool = False,
+                 unverified: Optional[list[dict[str, Any]]] = None) -> None:
+    """Scrive il survey in ``output_path``.
+
+    Args:
+        bib: le voci delle opere citate; se non è accanto al ``.tex``, se ne mette lì una copia.
+        template: al posto di quello della config.
+        strict_citations: senza citazioni in ordine (``validate_citation_integrity``) non si scrive.
+        unverified: le citazioni che non sono fra quelle verificate (``provenance.unverified``), per
+            il rapporto; None se non si sa.
+
+    Raises:
+        CitationIntegrityError: con ``strict_citations``; che cosa non va è anche nel rapporto.
     """
-    return {
-        "total_chars": len(latex_content),
-        "total_lines": latex_content.count("\n") + 1,
-        "sections": len(re.findall(r"\\section\{", latex_content)),
-        "subsections": len(re.findall(r"\\subsection\{", latex_content)),
-        "subsubsections": len(re.findall(r"\\subsubsection\{", latex_content)),
-        "citations": len(re.findall(r"\\cite\{", latex_content)),
-        "unique_cite_keys": len(set(re.findall(r"\\cite\{([^}]+)\}", latex_content))),
-        "tables": len(re.findall(r"\\begin\{table\}", latex_content)),
-        "figures": len(re.findall(r"\\begin\{figure\}", latex_content)),
-        "equations": len(re.findall(r"\\begin\{equation\}", latex_content)),
-        "itemize_lists": len(re.findall(r"\\begin\{itemize\}", latex_content)),
-        "enumerate_lists": len(re.findall(r"\\begin\{enumerate\}", latex_content)),
-        "verbatim_blocks": len(re.findall(r"\\begin\{verbatim\}", latex_content)),
-        "has_abstract": "\\begin{abstract}" in latex_content,
-        "has_bibliography": "\\bibliography{" in latex_content,
-    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if strict_citations:
+        blocked = None
+        try:
+            report = validate_citation_integrity(md_content, bib,
+                                                 require_dblp=settings.citability.require_dblp)
+        except CitationIntegrityError as exc:
+            report, blocked = exc.report, exc
+        output_path.with_name("citation_integrity_report.json").write_text(
+            json.dumps(report | {"unverified": unverified}, ensure_ascii=False, indent=2,
+                       sort_keys=True), encoding="utf-8")
+        if blocked:
+            raise blocked
+
+    made = _stamped(markdown_to_latex(
+        md_content, template=template or settings.output.latex_template, bib_file=bib.stem,
+        bib=bib.read_text(encoding="utf-8") if bib.is_file() else "", title=title, author=author))
+    if output_path.exists():
+        there = output_path.read_text(encoding="utf-8", errors="replace")
+        if there != _stamped(there.partition("\n")[2]):  # l'ha corretto qualcuno
+            number = 1
+            while (old := output_path.with_suffix(f".{number}.tex")).exists():
+                number += 1
+            output_path.rename(old)
+            logger.warning("%s si rifà dal Markdown: quello corretto a mano è in %s", output_path,
+                           old.name)
+    output_path.write_text(made, encoding="utf-8")
+    beside = output_path.with_name(f"{bib.stem}.bib")
+    if not bib.is_file():
+        logger.warning("%s cita %s, che non c'è", output_path, bib)
+    elif not (beside.exists() and beside.samefile(bib)):
+        shutil.copy2(bib, beside)
+    print_success(f"LaTeX: {output_path}")
 
 
-def print_export_summary(latex_content: str, output_path: Path | None = None) -> None:
-    """Stampa un riepilogo dell'export LaTeX con Rich."""
-    stats = get_export_stats(latex_content)
+def _stamped(tex: str) -> str:
+    """Il ``.tex`` con la sua impronta in cima: così si riconosce quello corretto a mano."""
+    return (f"% Made again from the Markdown at every export. Sha256 of what follows: "
+            f"{hashlib.sha256(tex.encode('utf-8')).hexdigest()}\n{tex}")
 
-    summary = {
-        "Caratteri totali": f"{stats['total_chars']:,}",
-        "Righe totali": f"{stats['total_lines']:,}",
-        "Sezioni": stats["sections"],
-        "Sottosezioni": stats["subsections"],
-        "Citazioni (\\cite)": stats["citations"],
-        "Chiavi uniche": stats["unique_cite_keys"],
-        "Tabelle": stats["tables"],
-        "Figure": stats["figures"],
-        "Liste puntate": stats["itemize_lists"],
-        "Liste numerate": stats["enumerate_lists"],
-        "Abstract": "✓" if stats["has_abstract"] else "✗",
-        "Bibliografia": "✓" if stats["has_bibliography"] else "✗",
-    }
 
-    if output_path:
-        summary["Output"] = str(output_path)
+# Chi fa il PDF, in ordine: il primo si scarica da sé i pacchetti che gli mancano, e non legge il
+# .aux che chi ha compilato a mano può aver lasciato a metà; l'altro non legge ~/.latexmkrc
+_COMPILERS = {"tectonic": ["--hide=survey.aux"],
+              "latexmk": ["-norc", "-pdf", "-interaction=nonstopmode", "-halt-on-error"]}
+_LONGEST_S = 900  # il primo survey, coi pacchetti da scaricare
 
-    print_table("📄 Export LaTeX — Riepilogo", summary)
+
+def make_pdf(tex: Path) -> Path:
+    """Il PDF di un ``.tex``, accanto a lui, col compilatore che c'è sul computer. Si compila dov'è,
+    con le sue immagini; i file di passaggio vanno in una cartella a parte.
+
+    Raises:
+        InfraError: non c'è un compilatore, o non ce l'ha fatta.
+    """
+    name, program = next(((one, found) for one in _COMPILERS if (found := shutil.which(one))),
+                         ("", ""))
+    if not program:
+        raise InfraError(f"Per il PDF ci vuole un LaTeX, e non c'è né tectonic né latexmk: {tex} è "
+                         "pronto, e si può compilare altrove col suo .bib")
+    with tempfile.TemporaryDirectory(prefix="paperhunter-") as folder:
+        try:
+            done = subprocess.run([program, f"--outdir={folder}", *_COMPILERS[name], tex.name],
+                                  cwd=tex.parent, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=_LONGEST_S)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise InfraError(f"{name} non ha fatto il PDF di {tex}: {exc}") from exc
+        made = Path(folder, tex.name).with_suffix(".pdf")
+        if done.returncode or not made.is_file():
+            raise InfraError(f"{name} non ha fatto il PDF di {tex} (uscita {done.returncode}):\n"
+                             + done.stdout.decode("utf-8", "replace").strip()[-1500:]
+                             + "\nUn errore del testo si corregge nel Markdown: il .tex si rifà"
+                             + f". {tex.stem}.pdf è ancora quello di prima" * tex.with_suffix(
+                                 ".pdf").exists())
+        write_atomic(path := tex.with_suffix(".pdf"), made.read_bytes())
+    print_success(f"PDF: {path}")
+    return path

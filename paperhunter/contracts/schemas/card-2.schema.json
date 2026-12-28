@@ -1,0 +1,662 @@
+{
+  "$defs": {
+    "Artifact": {
+      "additionalProperties": false,
+      "description": "Artefatto prodotto dal paper.",
+      "properties": {
+        "evidence": {
+          "description": "Frasi a sostegno",
+          "items": {
+            "pattern": "^[0-9a-f]{64}:s[1-9][0-9]*$",
+            "type": "string"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "name": {
+          "description": "Nome",
+          "title": "Name",
+          "type": "string"
+        },
+        "released": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Rilasciato pubblicamente",
+          "title": "Released"
+        },
+        "type": {
+          "description": "Tipo di artefatto",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "title": "Artifact",
+      "type": "object"
+    },
+    "CardIdentity": {
+      "additionalProperties": false,
+      "description": "Identità dell'opera, presa dal catalogo e mai generata.",
+      "properties": {
+        "authors": {
+          "description": "Autori dal catalogo",
+          "items": {
+            "type": "string"
+          },
+          "title": "Authors",
+          "type": "array"
+        },
+        "doc_id": {
+          "description": "Documento da cui è stata costruita la scheda",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Doc Id",
+          "type": "string"
+        },
+        "title": {
+          "description": "Titolo dal catalogo",
+          "title": "Title",
+          "type": "string"
+        },
+        "venue": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Sede di pubblicazione",
+          "title": "Venue"
+        },
+        "work_id": {
+          "description": "Opera (doc:<16 hex> se non ESATTA)",
+          "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+          "title": "Work Id",
+          "type": "string"
+        },
+        "year": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Anno",
+          "title": "Year"
+        }
+      },
+      "required": [
+        "work_id",
+        "doc_id",
+        "title"
+      ],
+      "title": "CardIdentity",
+      "type": "object"
+    },
+    "CardProvenance": {
+      "additionalProperties": false,
+      "description": "Come è stata prodotta la scheda; la versione sta nella chiave ``schema`` del documento.\n\n``valid`` ⇒ nessun errore; ``invalid`` ⇒ almeno un errore (i nomi dei validatori falliti).",
+      "properties": {
+        "errors": {
+          "description": "Validatori falliti",
+          "items": {
+            "type": "string"
+          },
+          "title": "Errors",
+          "type": "array"
+        },
+        "input_sha": {
+          "description": "SHA-256 dell'input",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Input Sha",
+          "type": "string"
+        },
+        "model": {
+          "description": "Modello che ha prodotto la scheda",
+          "title": "Model",
+          "type": "string"
+        },
+        "prompt_sha": {
+          "description": "SHA-256 del prompt",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Prompt Sha",
+          "type": "string"
+        },
+        "validation": {
+          "description": "Esito della validazione",
+          "enum": [
+            "valid",
+            "invalid"
+          ],
+          "title": "Validation",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "prompt_sha",
+        "input_sha",
+        "validation"
+      ],
+      "title": "CardProvenance",
+      "type": "object"
+    },
+    "CardScope": {
+      "additionalProperties": false,
+      "description": "Pertinenza del paper al tema della survey, decisa dall'LLM.",
+      "properties": {
+        "reason": {
+          "description": "Motivo della pertinenza",
+          "title": "Reason",
+          "type": "string"
+        },
+        "value": {
+          "description": "Pertinenza",
+          "enum": [
+            "core",
+            "adjacent",
+            "off_scope"
+          ],
+          "title": "Value",
+          "type": "string"
+        }
+      },
+      "required": [
+        "value",
+        "reason"
+      ],
+      "title": "CardScope",
+      "type": "object"
+    },
+    "CardSetup": {
+      "additionalProperties": false,
+      "description": "Impostazione sperimentale.",
+      "properties": {
+        "benchmarks_datasets": {
+          "description": "Benchmark e dataset usati",
+          "items": {
+            "$ref": "#/$defs/NamedWork"
+          },
+          "title": "Benchmarks Datasets",
+          "type": "array"
+        },
+        "metrics": {
+          "description": "Metriche",
+          "items": {
+            "type": "string"
+          },
+          "title": "Metrics",
+          "type": "array"
+        },
+        "subjects": {
+          "description": "Che cosa è studiato: modelli, materiali, persone, ...",
+          "items": {
+            "type": "string"
+          },
+          "title": "Subjects",
+          "type": "array"
+        }
+      },
+      "title": "CardSetup",
+      "type": "object"
+    },
+    "ContributionType": {
+      "description": "Che cosa porta un paper, in qualunque campo; come lo si chiama nel suo (un attacco, un\ncatalizzatore, uno studio clinico) lo dice ``OwnContribution.kind``.",
+      "enum": [
+        "method",
+        "benchmark_dataset",
+        "evaluation_study",
+        "tool_framework",
+        "theory_analysis",
+        "survey",
+        "position"
+      ],
+      "title": "ContributionType",
+      "type": "string"
+    },
+    "Limitation": {
+      "additionalProperties": false,
+      "description": "Limite del lavoro, dichiarato dagli autori o dedotto.",
+      "properties": {
+        "evidence": {
+          "description": "Frasi a sostegno",
+          "items": {
+            "pattern": "^[0-9a-f]{64}:s[1-9][0-9]*$",
+            "type": "string"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "stated_by": {
+          "description": "Chi lo dichiara",
+          "enum": [
+            "authors",
+            "inferred"
+          ],
+          "title": "Stated By",
+          "type": "string"
+        },
+        "text": {
+          "description": "Descrizione del limite",
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "stated_by"
+      ],
+      "title": "Limitation",
+      "type": "object"
+    },
+    "NamedWork": {
+      "additionalProperties": false,
+      "description": "Opera citata per nome (benchmark o dataset).",
+      "properties": {
+        "name": {
+          "description": "Nome",
+          "title": "Name",
+          "type": "string"
+        },
+        "work_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Opera, se risolta",
+          "title": "Work Id"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "NamedWork",
+      "type": "object"
+    },
+    "OwnContribution": {
+      "additionalProperties": false,
+      "description": "Contributo proprio del paper.",
+      "properties": {
+        "evidence": {
+          "description": "Frasi a sostegno",
+          "items": {
+            "pattern": "^[0-9a-f]{64}:s[1-9][0-9]*$",
+            "type": "string"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "kind": {
+          "description": "Tipo di contributo",
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Nome del metodo o artefatto",
+          "title": "Name"
+        },
+        "text": {
+          "description": "Descrizione del contributo",
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "kind"
+      ],
+      "title": "OwnContribution",
+      "type": "object"
+    },
+    "OwnResult": {
+      "additionalProperties": false,
+      "description": "Risultato proprio del paper (comprende i risultati headline).",
+      "properties": {
+        "baseline": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Termine di confronto",
+          "title": "Baseline"
+        },
+        "benchmark": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Prova o dati su cui è misurato",
+          "title": "Benchmark"
+        },
+        "evidence": {
+          "description": "Frasi a sostegno",
+          "items": {
+            "pattern": "^[0-9a-f]{64}:s[1-9][0-9]*$",
+            "type": "string"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "headline": {
+          "default": false,
+          "description": "Risultato principale",
+          "title": "Headline",
+          "type": "boolean"
+        },
+        "metric": {
+          "description": "Metrica",
+          "title": "Metric",
+          "type": "string"
+        },
+        "setting": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Impostazione sperimentale",
+          "title": "Setting"
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Che cosa è misurato: un modello, un materiale, delle persone, ...",
+          "title": "Subject"
+        },
+        "value": {
+          "description": "Valore, come scritto nel paper",
+          "title": "Value",
+          "type": "string"
+        }
+      },
+      "required": [
+        "metric",
+        "value"
+      ],
+      "title": "OwnResult",
+      "type": "object"
+    },
+    "ReportedWork": {
+      "additionalProperties": false,
+      "description": "Opera altrui riportata dal paper.",
+      "properties": {
+        "evidence": {
+          "description": "Frasi a sostegno",
+          "items": {
+            "pattern": "^[0-9a-f]{64}:s[1-9][0-9]*$",
+            "type": "string"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResolutionLevel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Livello di risoluzione"
+        },
+        "name": {
+          "description": "Nome dell'opera o del metodo",
+          "title": "Name",
+          "type": "string"
+        },
+        "relation": {
+          "description": "Relazione col paper",
+          "enum": [
+            "uses",
+            "extends",
+            "compares",
+            "baseline",
+            "background"
+          ],
+          "title": "Relation",
+          "type": "string"
+        },
+        "work_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Opera, se risolta",
+          "title": "Work Id"
+        }
+      },
+      "required": [
+        "name",
+        "relation"
+      ],
+      "title": "ReportedWork",
+      "type": "object"
+    },
+    "ResolutionLevel": {
+      "description": "Livello di risoluzione dell'identità di un'opera.",
+      "enum": [
+        "ESATTO",
+        "CANDIDATO",
+        "NON_RISOLTO"
+      ],
+      "title": "ResolutionLevel",
+      "type": "string"
+    },
+    "TextEvidence": {
+      "additionalProperties": false,
+      "description": "Testo con le sue evidenze (condizioni, lavori futuri, dichiarazioni di novità).",
+      "properties": {
+        "evidence": {
+          "description": "Frasi a sostegno",
+          "items": {
+            "pattern": "^[0-9a-f]{64}:s[1-9][0-9]*$",
+            "type": "string"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "text": {
+          "description": "Testo",
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "title": "TextEvidence",
+      "type": "object"
+    }
+  },
+  "$id": "paperhunter:card/2",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Scheda di un paper (``card/2``), salvata anche nello stadio ``invalid``.\n\nIl tipo controlla solo la forma: formato delle evidenze, ``work_id`` ``doc:`` coerente col\n``doc_id`` e coerenza della provenance. Le regole delle schede, ``problem`` e ``method``\nnon vuoti, il limite di 80 parole di ``method``, le evidenze del solo ``identity.doc_id`` e i\nminimi di evidenza stanno in ``cards.validators``. Le liste obbligatorie possono essere\nvuote (es. una survey non ha ``own_results``).",
+  "properties": {
+    "artifacts": {
+      "description": "Artefatti",
+      "items": {
+        "$ref": "#/$defs/Artifact"
+      },
+      "title": "Artifacts",
+      "type": "array"
+    },
+    "conditions": {
+      "description": "A quali condizioni il lavoro vale: accesso, dati, mezzi, chi o che cosa",
+      "items": {
+        "$ref": "#/$defs/TextEvidence"
+      },
+      "title": "Conditions",
+      "type": "array"
+    },
+    "contribution_types": {
+      "description": "Tipi di contributo",
+      "items": {
+        "$ref": "#/$defs/ContributionType"
+      },
+      "title": "Contribution Types",
+      "type": "array"
+    },
+    "future_work": {
+      "description": "Lavori futuri",
+      "items": {
+        "$ref": "#/$defs/TextEvidence"
+      },
+      "title": "Future Work",
+      "type": "array"
+    },
+    "identity": {
+      "$ref": "#/$defs/CardIdentity",
+      "description": "Identità, dal catalogo"
+    },
+    "limitations": {
+      "description": "Limiti",
+      "items": {
+        "$ref": "#/$defs/Limitation"
+      },
+      "title": "Limitations",
+      "type": "array"
+    },
+    "method": {
+      "description": "Metodo (al più 80 parole: controllo di validate_card)",
+      "title": "Method",
+      "type": "string"
+    },
+    "novelty_claims": {
+      "description": "Dichiarazioni di novità (mai verità)",
+      "items": {
+        "$ref": "#/$defs/TextEvidence"
+      },
+      "title": "Novelty Claims",
+      "type": "array"
+    },
+    "own_contributions": {
+      "description": "Contributi propri",
+      "items": {
+        "$ref": "#/$defs/OwnContribution"
+      },
+      "title": "Own Contributions",
+      "type": "array"
+    },
+    "own_results": {
+      "description": "Risultati propri",
+      "items": {
+        "$ref": "#/$defs/OwnResult"
+      },
+      "title": "Own Results",
+      "type": "array"
+    },
+    "problem": {
+      "description": "Problema affrontato",
+      "title": "Problem",
+      "type": "string"
+    },
+    "provenance": {
+      "$ref": "#/$defs/CardProvenance",
+      "description": "Provenienza della scheda"
+    },
+    "reported_works": {
+      "description": "Opere altrui riportate",
+      "items": {
+        "$ref": "#/$defs/ReportedWork"
+      },
+      "title": "Reported Works",
+      "type": "array"
+    },
+    "schema": {
+      "const": "card/2",
+      "default": "card/2",
+      "title": "Schema",
+      "type": "string"
+    },
+    "scope": {
+      "$ref": "#/$defs/CardScope",
+      "description": "Pertinenza"
+    },
+    "setup": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CardSetup"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Impostazione sperimentale"
+    }
+  },
+  "required": [
+    "identity",
+    "scope",
+    "contribution_types",
+    "problem",
+    "method",
+    "own_contributions",
+    "own_results",
+    "limitations",
+    "provenance",
+    "schema"
+  ],
+  "title": "Card",
+  "type": "object"
+}

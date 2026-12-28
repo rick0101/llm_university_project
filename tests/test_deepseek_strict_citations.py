@@ -1,28 +1,26 @@
-"""Regression test per DeepSeek thinking e gate citazionale DBLP strict."""
+"""Regression test per DeepSeek thinking e gate citazionale dell'export."""
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from paperhunter.ingestion.dblp_lookup import DblpLookup, DblpResult
-from paperhunter.ingestion.bibtex_generator import enrich_paper_bibtex, save_master_bib
-from paperhunter.config import _build_settings
-from paperhunter.models import Paper
+import paperhunter
+from paperhunter.config import CitabilityConfig, _build_settings
 from paperhunter.postprocessing import latex_exporter
 from paperhunter.postprocessing.latex_exporter import (
     CitationIntegrityError,
     validate_citation_integrity,
 )
-from paperhunter.utils.llm_factory import DeepSeekLLM
-from paperhunter.utils.rate_limiter import NoOpLimiter, get_embedding_limiter, get_llm_limiter
-from paperhunter.agents.critic_agent import (
-    _extract_citations_from_text as extract_critic_citations,
-    _extract_claims_for_citation,
-)
+from paperhunter.llm.client import OpenRouterChat
+from tests.fakes import streamed
+
+PACKAGE = Path(paperhunter.__file__).parent
 
 
 class _FakeUsage:
@@ -38,14 +36,14 @@ class _FakeCompletions:
         self.request = kwargs
         message = SimpleNamespace(content="verified response")
         choice = SimpleNamespace(message=message, finish_reason="stop")
-        return SimpleNamespace(choices=[choice], usage=_FakeUsage())
+        return streamed(SimpleNamespace(choices=[choice], usage=_FakeUsage()))
 
 
-def test_deepseek_v4_pro_uses_native_thinking_max_without_temperature():
+def test_openrouter_reasoning_max_without_temperature():
     """La richiesta deve usare esattamente il profilo qualità massimo richiesto."""
-    llm = DeepSeekLLM(
+    llm = OpenRouterChat(
         api_key="test-key",
-        model="deepseek-v4-pro",
+        model="deepseek/deepseek-v4.1-flash",
         thinking_enabled=True,
         reasoning_effort="max",
     )
@@ -55,80 +53,22 @@ def test_deepseek_v4_pro_uses_native_thinking_max_without_temperature():
     response = llm.complete("Check this source")
 
     assert response.text == "verified response"
-    assert fake.request["model"] == "deepseek-v4-pro"
-    assert fake.request["reasoning_effort"] == "max"
-    assert fake.request["extra_body"] == {"thinking": {"type": "enabled"}}
+    assert fake.request["model"] == "deepseek/deepseek-v4.1-flash"
+    assert "reasoning_effort" not in fake.request
+    assert fake.request["extra_body"] == {
+        "reasoning": {"effort": "max"},
+        "provider": {"data_collection": "deny"},
+        "usage": {"include": True},
+    }
     assert "temperature" not in fake.request
     assert "top_p" not in fake.request
 
 
-def test_deepseek_and_local_embeddings_do_not_use_gemini_rate_limits():
-    assert isinstance(get_llm_limiter("deepseek"), NoOpLimiter)
-    assert isinstance(get_embedding_limiter("huggingface"), NoOpLimiter)
-
-
 def test_google_llm_provider_is_rejected_by_environment(monkeypatch):
-    """Il profilo DeepSeek-only deve fallire prima di inizializzare Gemini."""
+    """Un provider tolto (Google) fa fallire la config con l'indicazione di usare openrouter."""
     monkeypatch.setenv("LLM_PROVIDER", "google")
-    with pytest.raises(ValueError, match="deepseek"):
+    with pytest.raises(ValueError, match="openrouter"):
         _build_settings()
-
-
-def test_grouped_citations_are_individually_verified():
-    first = "Smith_2024_First_abcd1234"
-    second = "Jones_2025_Second_efgh5678"
-    text = f"The methods differ substantially [{first}, {second}]."
-    assert extract_critic_citations(text) == [first, second]
-    assert text in _extract_claims_for_citation(text, first)
-    assert text in _extract_claims_for_citation(text, second)
-
-
-def test_dblp_strict_match_requires_title_author_and_exact_year(tmp_path):
-    lookup = DblpLookup(cache_dir=tmp_path)
-    good = {
-        "title": "Attention Is All You Need.",
-        "authors": {"author": [{"text": "Ashish Vaswani"}, {"text": "Noam Shazeer"}]},
-        "year": "2017",
-        "type": "Conference and Workshop Papers",
-        "key": "conf/nips/VaswaniSPUJGKP17",
-    }
-
-    hit, similarity = lookup._select_best_hit(
-        [good],
-        "Attention Is All You Need",
-        2017,
-        threshold=0.90,
-        target_authors=["Ashish Vaswani"],
-        require_author_match=True,
-        require_exact_year=True,
-    )
-    assert hit == good
-    assert similarity > 0.99
-
-    wrong_author = {**good, "authors": {"author": [{"text": "Jane Doe"}]}}
-    hit, _ = lookup._select_best_hit(
-        [wrong_author],
-        "Attention Is All You Need",
-        2017,
-        threshold=0.90,
-        target_authors=["Ashish Vaswani"],
-        require_author_match=True,
-        require_exact_year=True,
-    )
-    assert hit is None
-
-    wrong_year = {**good, "year": "2018"}
-    hit, _ = lookup._select_best_hit(
-        [wrong_year],
-        "Attention Is All You Need",
-        2017,
-        threshold=0.90,
-        target_authors=["Ashish Vaswani"],
-        require_author_match=True,
-        require_exact_year=True,
-    )
-    assert hit is None
-    lookup.close()
 
 
 def _write_verified_fixture(tmp_path):
@@ -184,61 +124,118 @@ def test_final_integrity_gate_blocks_bibtex_drift(tmp_path):
         )
 
 
-def test_final_integrity_gate_blocks_missing_manifest(tmp_path, monkeypatch):
+def test_final_integrity_gate_blocks_a_key_without_an_entry(tmp_path):
+    key, _, bib_path, _ = _write_verified_fixture(tmp_path)
+    with pytest.raises(CitationIntegrityError, match="senza entry BibTeX: Rossi_2024_X_abcdef"):
+        validate_citation_integrity(f"Un risultato [{key}, Rossi_2024_X_abcdef].", bib_path)
+
+
+@pytest.mark.parametrize("require_dblp", [False, True])
+def test_final_integrity_gate_blocks_missing_manifest(tmp_path, monkeypatch, require_dblp):
     key, _, bib_path, manifest_path = _write_verified_fixture(tmp_path)
     manifest_path.unlink()
     # Evita che un manifest di una run reale funga da fallback per il fixture.
     monkeypatch.setattr(latex_exporter.settings.output, "base_dir", tmp_path)
 
-    with pytest.raises(CitationIntegrityError, match="manifest DBLP assente"):
+    with pytest.raises(CitationIntegrityError,
+                       match=f"manifest assente.*corpus release --out {tmp_path}"):
         validate_citation_integrity(
             f"This result is established by [{key}].",
             bib_path,
-            require_dblp=True,
+            require_dblp=require_dblp,
         )
 
 
-def test_ingestion_builds_a_valid_manifest_from_official_dblp(monkeypatch, tmp_path):
-    official = """@inproceedings{conf/nips/VaswaniSPUJGKP17,
-  author = {Ashish Vaswani and Noam Shazeer},
-  title = {Attention is All you Need},
-  booktitle = {Advances in Neural Information Processing Systems 30},
-  year = {2017}
-}"""
-    result = DblpResult(
-        dblp_key="conf/nips/VaswaniSPUJGKP17",
-        bibtex=official,
-        dblp_type="Conference and Workshop Papers",
-        title="Attention is All you Need",
-        similarity=1.0,
-        authors=["Ashish Vaswani", "Noam Shazeer"],
-        year=2017,
-        venue="NeurIPS",
-        record_url="https://dblp.org/rec/conf/nips/VaswaniSPUJGKP17",
-    )
-    fake_lookup = SimpleNamespace(lookup_bibtex=lambda **kwargs: result)
-    monkeypatch.setattr(
-        "paperhunter.ingestion.bibtex_generator.get_dblp_lookup",
-        lambda: fake_lookup,
-    )
-    paper = Paper(
-        title="Attention Is All You Need",
-        authors=["Ashish Vaswani"],
-        year=2017,
-        url="https://arxiv.org/abs/1706.03762",
-    )
+RECORDS = {
+    # v3.6: il record non dice la fonte, ed è DBLP.
+    "v36": {"dblp_key": "conf/x/A17", "dblp_url": "https://dblp.org/rec/conf/x/A17"},
+    "dblp": {"source": "dblp", "url": "https://dblp.org/rec/conf/x/A17",
+             "dblp_key": "conf/x/A17", "dblp_url": "https://dblp.org/rec/conf/x/A17"},
+    "crossref": {"source": "crossref", "url": "https://doi.org/10.1000/x.1", "dblp_key": None,
+                 "dblp_url": None},
+    "arxiv": {"source": "arxiv", "url": "https://arxiv.org/abs/2301.00001", "dblp_key": None,
+              "dblp_url": None},
+}
 
-    enriched = enrich_paper_bibtex(paper)
-    bib_path = save_master_bib([], tmp_path / "references.bib", papers=[enriched])
 
-    assert enriched.is_citable is True
-    assert enriched.dblp_verified is True
-    assert enriched.bibtex_source == "dblp"
-    assert enriched.bibtex_key.endswith("_7d858ca9")
-    assert "@inproceedings" in bib_path.read_text(encoding="utf-8")
-    report = validate_citation_integrity(
-        f"Transformers use self-attention [{enriched.bibtex_key}].",
-        bib_path,
-        require_dblp=True,
-    )
-    assert report["passed"] is True
+def _gate(tmp_path, record, **options):
+    """Il gate su una citazione sola, col suo ``record`` nel manifest."""
+    key, _, bib_path, manifest_path = _write_verified_fixture(tmp_path)
+    sha = json.loads(manifest_path.read_text())[key]["bibtex_sha256"]
+    manifest_path.write_text(json.dumps(
+        {key: {"verified": True, "bibtex_sha256": sha, **record}} if record else {}))
+    return validate_citation_integrity(f"Un risultato [{key}].", bib_path, **options)
+
+
+@pytest.mark.parametrize("name", RECORDS)
+def test_gate_accepts_every_verified_identity(tmp_path, name):
+    assert _gate(tmp_path, RECORDS[name])["passed"] is True
+
+
+@pytest.mark.parametrize("name", RECORDS)
+def test_gate_can_be_restricted_to_dblp(tmp_path, name):
+    if name in ("v36", "dblp"):
+        assert _gate(tmp_path, RECORDS[name], require_dblp=True)["passed"] is True
+    else:
+        with pytest.raises(CitationIntegrityError, match="non è in DBLP"):
+            _gate(tmp_path, RECORDS[name], require_dblp=True)
+
+
+@pytest.mark.parametrize("name,change,problem", [
+    ("v36", None, "record non verificato"),
+    *((name, {"verified": False}, "record non verificato") for name in RECORDS),
+    *((name, {"bibtex_sha256": "0" * 64}, "diversa da quella verificata") for name in RECORDS),
+    ("v36", {"dblp_key": ""}, "URL DBLP canonici mancanti"),
+    ("v36", {"dblp_url": "https://example.org/A17"}, "URL DBLP canonici mancanti"),
+    ("dblp", {"dblp_key": None}, "URL DBLP canonici mancanti"),
+    ("crossref", {"source": "openalex"}, "URL DBLP canonici mancanti"),  # fonte mai vista
+    ("crossref", {"url": None}, "URL canonici mancanti"),
+    ("crossref", {"url": "https://doi.org/"}, "URL canonici mancanti"),
+    ("crossref", {"url": "https://example.org/?https://doi.org/10.1/x"}, "URL canonici mancanti"),
+    ("arxiv", {"url": "https://doi.org/10.1000/x.1"}, "URL canonici mancanti"),
+])
+def test_gate_blocks(tmp_path, name, change, problem):
+    with pytest.raises(CitationIntegrityError, match=problem) as blocked:
+        _gate(tmp_path, change and {**RECORDS[name], **change})
+    assert len(blocked.value.report["errors"]) == 1 and not blocked.value.report["passed"]
+
+
+@pytest.mark.parametrize("require_dblp", [False, True])
+def test_the_export_uses_the_configured_gate(tmp_path, monkeypatch, require_dblp):
+    key, _, bib_path, manifest_path = _write_verified_fixture(tmp_path)
+    record = json.loads(manifest_path.read_text())[key]
+    manifest_path.write_text(json.dumps({key: {**record, **RECORDS["arxiv"]}}))
+    monkeypatch.setattr(latex_exporter.settings.citability, "require_dblp", require_dblp)
+
+    def export():
+        latex_exporter.export_latex(f"# Titolo\n\nUn risultato [{key}].\n",
+                                    tmp_path / "survey.tex", bib=bib_path, strict_citations=True)
+
+    if require_dblp:
+        with pytest.raises(CitationIntegrityError, match="non è in DBLP"):
+            export()
+    else:
+        export()
+    assert (tmp_path / "survey.tex").exists() is not require_dblp
+
+
+def test_every_citability_setting_is_read():
+    """Una chiave che nessuno legge promette un controllo che non c'è."""
+    read = {node.attr for path in PACKAGE.rglob("*.py")
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "citability"}
+    assert read == set(CitabilityConfig.model_fields)
+
+
+def test_citability_of_the_config_files(monkeypatch, tmp_path):
+    """Un config della v3.6 si carica con le chiavi tolte, e chiede DBLP come allora."""
+    monkeypatch.delenv("CITABILITY", raising=False)
+    old = tmp_path / "old.yaml"
+    old.write_text("llm_provider: openrouter\ncitability:\n  require_dblp: true\n"
+                   "  allow_s2_high_conf: false\n  minimum_title_similarity: 0.90\n")
+    assert _build_settings(old).citability.model_dump() == {
+        "require_dblp": True, "final_latex_fail_on_error": True}
+    assert _build_settings(PACKAGE.parent / "config.yaml").citability == CitabilityConfig()
+    assert CitabilityConfig().model_dump() == {
+        "require_dblp": False, "final_latex_fail_on_error": True}

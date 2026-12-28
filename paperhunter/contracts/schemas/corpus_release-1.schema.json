@@ -1,0 +1,95 @@
+{
+  "$defs": {
+    "ResolutionLevel": {
+      "description": "Livello di risoluzione dell'identità di un'opera.",
+      "enum": [
+        "ESATTO",
+        "CANDIDATO",
+        "NON_RISOLTO"
+      ],
+      "title": "ResolutionLevel",
+      "type": "string"
+    }
+  },
+  "$id": "paperhunter:corpus_release/1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Documento ``corpus_release/1``: descrive il CSV del corpus che gli sta accanto.\n\nLo scrive ``paperhunter corpus release``. Il CSV ha una riga per documento e nessun\nPDF né percorso; ogni conteggio ripartisce tutti i documenti.",
+  "properties": {
+    "by_acquisition": {
+      "additionalProperties": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "description": "Per via d'acquisizione",
+      "title": "By Acquisition",
+      "type": "object"
+    },
+    "by_category": {
+      "additionalProperties": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "description": "Per categoria",
+      "title": "By Category",
+      "type": "object"
+    },
+    "by_level": {
+      "additionalProperties": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "description": "Per livello di identità",
+      "propertyNames": {
+        "$ref": "#/$defs/ResolutionLevel"
+      },
+      "title": "By Level",
+      "type": "object"
+    },
+    "columns": {
+      "description": "Colonne del CSV, in ordine",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Columns",
+      "type": "array"
+    },
+    "csv_file": {
+      "description": "Nome del CSV, senza cartella",
+      "pattern": "^[^/\\\\]+$",
+      "title": "Csv File",
+      "type": "string"
+    },
+    "csv_sha256": {
+      "description": "SHA-256 dei byte del CSV",
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Csv Sha256",
+      "type": "string"
+    },
+    "documents": {
+      "description": "Documenti (righe del CSV)",
+      "minimum": 0,
+      "title": "Documents",
+      "type": "integer"
+    },
+    "schema": {
+      "const": "corpus_release/1",
+      "default": "corpus_release/1",
+      "title": "Schema",
+      "type": "string"
+    }
+  },
+  "required": [
+    "csv_file",
+    "csv_sha256",
+    "columns",
+    "documents",
+    "by_level",
+    "by_category",
+    "by_acquisition",
+    "schema"
+  ],
+  "title": "CorpusRelease",
+  "type": "object"
+}

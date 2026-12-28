@@ -1,0 +1,358 @@
+{
+  "$defs": {
+    "Callout": {
+      "additionalProperties": false,
+      "description": "Richiamo a un'opera nel testo di un passaggio: bibliografico (es. ``[12]``) o, nei passaggi\nannotati, il nome con cui il documento la chiama dove non la cita (es. ``GCG``).\n\nGli offset sono relativi al ``text`` del passaggio (non alla frase), intervallo semiaperto.",
+      "properties": {
+        "end": {
+          "description": "Fine (esclusa) del richiamo nel testo del passaggio",
+          "title": "End",
+          "type": "integer"
+        },
+        "ref_local_id": {
+          "description": "ID locale del riferimento nel documento (es. b12)",
+          "pattern": "^[A-Za-z0-9_.:-]{1,64}$",
+          "title": "Ref Local Id",
+          "type": "string"
+        },
+        "sid": {
+          "anyOf": [
+            {
+              "pattern": "^s[1-9][0-9]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Frase che contiene il richiamo",
+          "title": "Sid"
+        },
+        "start": {
+          "description": "Inizio del richiamo nel testo del passaggio",
+          "minimum": 0,
+          "title": "Start",
+          "type": "integer"
+        },
+        "work_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Opera citata; nullo fino alla risoluzione",
+          "title": "Work Id"
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "ref_local_id"
+      ],
+      "title": "Callout",
+      "type": "object"
+    },
+    "SectionRole": {
+      "description": "Ruolo della sezione da cui viene un passaggio (``other`` = non classificabile).",
+      "enum": [
+        "abstract",
+        "introduction",
+        "related",
+        "background",
+        "method",
+        "experiments",
+        "results",
+        "discussion",
+        "limitations",
+        "conclusion",
+        "appendix",
+        "caption",
+        "table",
+        "other"
+      ],
+      "title": "SectionRole",
+      "type": "string"
+    },
+    "SentenceRole": {
+      "description": "Ruolo di attribuzione di una frase del documento (AIM non esiste: si legge OWN).",
+      "enum": [
+        "OWN",
+        "REPORTED",
+        "MIXED",
+        "BACKGROUND"
+      ],
+      "title": "SentenceRole",
+      "type": "string"
+    },
+    "Span": {
+      "additionalProperties": false,
+      "description": "Intervallo semiaperto ``[start, end)`` di indici di stringa Python, con ``start < end``.",
+      "properties": {
+        "end": {
+          "description": "Fine (esclusa)",
+          "title": "End",
+          "type": "integer"
+        },
+        "start": {
+          "description": "Inizio (incluso)",
+          "minimum": 0,
+          "title": "Start",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "title": "Span",
+      "type": "object"
+    }
+  },
+  "$id": "paperhunter:passage/1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Payload v4 di un passaggio (``passage/1``): il JSONL che lo contiene è la fonte di verità.\n\n``sent_spans`` dà l'intervallo di ogni frase di ``sids`` nel ``text``: è l'unico modo di avere\ntesto e hash di una frase dal JSONL. I campi ``is_citable``, ``bibtex_key`` e\n``citation_tier`` non esistono: si leggono dal catalogo al momento dell'uso.",
+  "properties": {
+    "callouts": {
+      "description": "Richiami nel testo",
+      "items": {
+        "$ref": "#/$defs/Callout"
+      },
+      "title": "Callouts",
+      "type": "array"
+    },
+    "category": {
+      "description": "Categorie (filtro)",
+      "items": {
+        "type": "string"
+      },
+      "title": "Category",
+      "type": "array"
+    },
+    "chunk_id": {
+      "description": "ID del passaggio (lo compone ``ingestion.passages``)",
+      "pattern": "^[0-9a-f]{16}$",
+      "title": "Chunk Id",
+      "type": "string"
+    },
+    "cited_work_ids": {
+      "description": "Opere citate nel passaggio (attribuzione)",
+      "items": {
+        "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+        "type": "string"
+      },
+      "title": "Cited Work Ids",
+      "type": "array"
+    },
+    "content_sha": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "SHA-256 del testo",
+      "title": "Content Sha"
+    },
+    "doc_id": {
+      "description": "Documento di provenienza",
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Doc Id",
+      "type": "string"
+    },
+    "embed_header_v": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Versione dell'intestazione embeddata",
+      "title": "Embed Header V"
+    },
+    "embed_sha": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "SHA-256 del testo embeddato",
+      "title": "Embed Sha"
+    },
+    "has_reported": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Il passaggio riporta lavori altrui",
+      "title": "Has Reported"
+    },
+    "n_tokens": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Lunghezza in token",
+      "title": "N Tokens"
+    },
+    "order": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Posizione del passaggio nel documento",
+      "title": "Order"
+    },
+    "own_ratio": {
+      "anyOf": [
+        {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Quota di frasi sul lavoro proprio",
+      "title": "Own Ratio"
+    },
+    "parse_quality": {
+      "anyOf": [
+        {
+          "enum": [
+            "tei",
+            "fallback"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Origine delle frasi: TEI o splitter del ripiego",
+      "title": "Parse Quality"
+    },
+    "schema": {
+      "const": "passage/1",
+      "default": "passage/1",
+      "title": "Schema",
+      "type": "string"
+    },
+    "section_path": {
+      "description": "Intestazioni dalla radice alla sezione; vuota nel ripiego",
+      "items": {
+        "type": "string"
+      },
+      "title": "Section Path",
+      "type": "array"
+    },
+    "section_role": {
+      "$ref": "#/$defs/SectionRole",
+      "description": "Ruolo della sezione"
+    },
+    "sent_attr": {
+      "description": "Ruolo di attribuzione di ogni frase",
+      "patternProperties": {
+        "^s[1-9][0-9]*$": {
+          "$ref": "#/$defs/SentenceRole"
+        }
+      },
+      "title": "Sent Attr",
+      "type": "object"
+    },
+    "sent_spans": {
+      "description": "Intervallo di ogni frase nel testo, uno per sid e nello stesso ordine",
+      "items": {
+        "$ref": "#/$defs/Span"
+      },
+      "title": "Sent Spans",
+      "type": "array"
+    },
+    "sids": {
+      "description": "Frasi del passaggio, uniche e crescenti per numero",
+      "items": {
+        "pattern": "^s[1-9][0-9]*$",
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Sids",
+      "type": "array"
+    },
+    "text": {
+      "description": "Testo originale, con i richiami intatti",
+      "minLength": 1,
+      "title": "Text",
+      "type": "string"
+    },
+    "work_id": {
+      "description": "Opera del documento (doc:<16 hex> se non ESATTA)",
+      "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+      "title": "Work Id",
+      "type": "string"
+    },
+    "year": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Anno dell'opera (filtro)",
+      "title": "Year"
+    }
+  },
+  "required": [
+    "chunk_id",
+    "doc_id",
+    "work_id",
+    "section_path",
+    "section_role",
+    "sids",
+    "text",
+    "sent_spans",
+    "schema"
+  ],
+  "title": "PassagePayloadV4",
+  "type": "object"
+}

@@ -1,0 +1,166 @@
+{
+  "$defs": {
+    "DocumentFailure": {
+      "additionalProperties": false,
+      "description": "Un documento fermo a uno stadio.",
+      "properties": {
+        "doc_id": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Doc Id",
+          "type": "string"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "File, relativo alla cartella dei PDF",
+          "title": "Path"
+        },
+        "reason": {
+          "minLength": 1,
+          "title": "Reason",
+          "type": "string"
+        },
+        "stage": {
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "title": "Stage",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "failed_retryable",
+            "failed_permanent"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "doc_id",
+        "path",
+        "status",
+        "stage",
+        "reason"
+      ],
+      "title": "DocumentFailure",
+      "type": "object"
+    },
+    "StageCoverage": {
+      "additionalProperties": false,
+      "description": "Quanti documenti hanno passato uno stadio dell'ingest, e come.",
+      "properties": {
+        "failed": {
+          "minimum": 0,
+          "title": "Failed",
+          "type": "integer"
+        },
+        "ok": {
+          "minimum": 0,
+          "title": "Ok",
+          "type": "integer"
+        },
+        "partial": {
+          "description": "Un risultato c'è, ma peggiore del previsto",
+          "minimum": 0,
+          "title": "Partial",
+          "type": "integer"
+        },
+        "skipped": {
+          "description": "Stadio saltato per scelta",
+          "minimum": 0,
+          "title": "Skipped",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ok",
+        "partial",
+        "skipped",
+        "failed"
+      ],
+      "title": "StageCoverage",
+      "type": "object"
+    }
+  },
+  "$id": "paperhunter:coverage/1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Copertura del corpus alla fine di un ingest, ``coverage/1``: tutto il catalogo, non solo i\ndocumenti lavorati dal run.",
+  "properties": {
+    "by_stage": {
+      "description": "Stadi dell'ultimo tentativo",
+      "patternProperties": {
+        "^[a-z][a-z0-9_]*$": {
+          "$ref": "#/$defs/StageCoverage"
+        }
+      },
+      "title": "By Stage",
+      "type": "object"
+    },
+    "by_status": {
+      "additionalProperties": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "description": "Tutti gli stati, anche a 0",
+      "propertyNames": {
+        "enum": [
+          "pending",
+          "processing",
+          "done",
+          "failed_retryable",
+          "failed_permanent",
+          "excluded"
+        ]
+      },
+      "title": "By Status",
+      "type": "object"
+    },
+    "created_at": {
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})$",
+      "title": "Created At",
+      "type": "string"
+    },
+    "documents": {
+      "description": "Documenti del corpus (esclusi gli excluded)",
+      "minimum": 0,
+      "title": "Documents",
+      "type": "integer"
+    },
+    "failures": {
+      "items": {
+        "$ref": "#/$defs/DocumentFailure"
+      },
+      "title": "Failures",
+      "type": "array"
+    },
+    "run_id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "title": "Run Id",
+      "type": "string"
+    },
+    "schema": {
+      "const": "coverage/1",
+      "default": "coverage/1",
+      "title": "Schema",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "created_at",
+    "documents",
+    "by_status",
+    "by_stage",
+    "failures",
+    "schema"
+  ],
+  "title": "Coverage",
+  "type": "object"
+}

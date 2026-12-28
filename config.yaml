@@ -1,246 +1,255 @@
 # ============================================================================
-# LLM Security Survey Generator — Configurazione Centralizzata
+# PaperHunter — Configurazione
 # ============================================================================
 # API keys vanno nel file .env (mai commitare!)
 # Tutto il resto è configurabile qui.
 # ============================================================================
 
-# --- Priorità Recency (globale) ---
-# Se true, i paper più recenti ricevono priorità durante ingestion, retrieval e L2 summarization.
-# Se false, tutti i paper vengono trattati allo stesso modo indipendentemente dall'anno.
-recency_priority: true
+# --- Di che cosa parla il survey ---
+# Il tema entra nei prompt, che per il resto valgono per ogni argomento. Questo è il corpus che ha le
+# cartelle scritte in questo file; per un altro tema se ne fa uno in corpora_dir, con cartelle,
+# tema e titolo suoi («paperhunter search» lo propone, «paperhunter corpus new» lo fa), e ci si
+# lavora con «paperhunter --corpus <nome> …». Tutto il resto di questo file vale anche per lui.
+corpora_dir: "./corpora"
+survey:
+  # In inglese, come si direbbe dopo «a survey on». Chi lo cambia cambi anche scope e, più in basso,
+  # output.title.
+  topic: "the security and safety of large language models (LLMs) and of the systems built on them"
+  # Che cosa sta dentro e che cosa fuori, se il tema da solo non lo dice.
+  scope: >-
+    attacks on, defenses of, or the safety and reliability of LLMs or systems built on them. Papers on
+    the security of models that are not language models (image classifiers, diffusion models, graph
+    networks) are off scope.
 
-# Provider obbligatorio: DeepSeek API nativa.
-# Google/Gemini non è supportato in questo profilo.
-llm_provider: "deepseek"
-# Policy fail-closed: niente Vision, embedding multimodali o generazione immagini.
-visual_features_enabled: false
+# Provider unico: OpenRouter, per chat ed embedding (chiave OPENROUTER_API_KEY nel .env).
+# Un altro valore (deepseek, google, huggingface) fa uscire ogni comando con 2.
+llm_provider: "openrouter"
 
-# --- DeepSeek API nativa ---
-# V4 Pro is text-only. Reasoning is high for synthesis and disabled for small
-# deterministic JSON/editorial tasks so visible output has headroom.
-deepseek:
-  api_base: "https://api.deepseek.com"
-  # Profilo economico: entrambi i tier logici usano V4 Flash, così eventuali
-  # call site legacy che chiedono "pro" non riattivano il modello costoso.
-  flash_model: "deepseek-v4-flash"
-  pro_model: "deepseek-v4-flash"
+# --- OpenRouter: modelli per ruolo, generazione e tentativi ---
+# I modelli si scelgono qui: i valori scritti nel codice sono solo un punto di partenza.
+# Ruoli di chat: planner (sceglie che cosa sostiene ogni sottosezione, riempie le righe delle sue
+# tabelle e fa l'outline), writer (scrive il corpo, un capoverso alla volta), lead_writer
+# (introduzione, sfide aperte, conclusione e abstract), reviser (corregge le frasi di tutte), critic,
+# judge, council, relevance_filter e cards.
+# Modello di un ruolo = role_models[ruolo], se c'è, altrimenti chat_model.
+# Il ragionamento serve al piano e alle righe; un capoverso, con le sue frasi già scelte, lo scrive
+# bene un modello piccolo e veloce. Ciò che rifiuta di scrivere lo scrive reviser.
+# lead_writer è l'unico modello caro: quattro richieste a survey, circa 2 $ in tutto, per le parti che
+# si leggono per prime. Senza (basta togliere la riga) le scrivono gli altri: sfide aperte e
+# conclusione per punti, come il corpo; introduzione e abstract writer. Un modello molto moderato può
+# rifiutare un tema: claude-opus-5.6 l'ha fatto con la sicurezza degli LLM, e ogni rifiuto è costato
+# quasi 0,40 $. Se rifiuta una parte non gli si chiedono le altre, e la metodologia dice chi
+# ha scritto le prime tre.
+# Le citazioni le giudica critic; ciò che accetta lo legge judge: basta un no. Vanno di famiglie
+# diverse, e diverse da writer, perché un modello tende ad approvare ciò che scrive lui; senza judge
+# il giudice è uno, e con council sono tre. Un terzo giudice c'è stato (claude-haiku-5.5): più di
+# metà della spesa dei giudizi, per uno su otto dei problemi trovati. Un modello moderato da
+# OpenRouter può rifiutare un testo sugli attacchi: decidono gli altri, e lo si dice.
+# Ogni richiesta manda provider.data_collection = "deny". Ai giudici si chiede sempre il massimo del
+# ragionamento ("max"); a chi scrive, e agli altri, quanto dice reasoning_effort ("high" o "max").
+# Il ragionamento conta nei token d'uscita: con 32768 un modello che ci pensa molto non arriva a
+# rispondere. 384000 è quasi dieci volte il ragionamento più lungo visto: non è una misura da
+# rispettare, ferma solo un modello che si ripete all'infinito. Oltre si perdono altri fornitori di
+# DeepSeek (con 384000 ne restano 56 su 68). Un modello che ne dà meno si ferma al suo massimo:
+# mistral-5-flash a 262144, claude-opus-5.6 a 128000. OpenRouter impegna il costo massimo di ogni
+# richiesta in corso: con pochi euro di credito ne vanno poche insieme, e le altre aspettano.
+# Un ruolo può avere uno sforzo e un limite di token suoi (role_efforts, role_max_output_tokens):
+# planner e writer sono stati provati così, e col massimo ci mettono minuti a riga e a capoverso.
+# Spendere meno: reasoning_effort "high", max_output_tokens 32768, cards.thinking false.
+openrouter:
+  api_base: "https://openrouter.ai/api/v1"
+  chat_model: "deepseek/deepseek-v4.1-flash-1214"
+  role_models:
+    writer: "anthropic/claude-haiku-5.5"
+    lead_writer: "anthropic/claude-opus-5.6"
+    judge: "mistralai/mistral-5-flash"
+  role_efforts:
+    planner: "high"
+    writer: "high"
+    lead_writer: "high"
+    relevance_filter: "high"
+  role_max_output_tokens:
+    lead_writer: 32000                         # cinque volte la risposta più lunga vista
+    relevance_filter: 65536
   thinking_enabled: true
-  # Prevent hidden reasoning from consuming the whole shared output budget.
-  reasoning_effort: "high"
-  max_output_tokens_flash: 32768
-  max_output_tokens_pro: 65536
-  timeout: 1200
-  # Hard provider-wide cap; caller-level retry requests cannot exceed this.
-  max_retries: 2
-  max_continuation_attempts: 2
-  retry_strategy: "finite"
+  reasoning_effort: "max"
+  max_output_tokens: 384000
+  timeout: 600                                 # secondi senza ricevere niente
+  # Tetto dei tentativi per richiesta sui guasti transitori (rete, timeout, 429, 5xx,
+  # risposta vuota); poi l'errore ferma il comando (exit 3) e write riprende con --resume.
+  max_retries: 5
+  # Un servizio giù, o che dice «troppe richieste», non costa: prima di contare quei tentativi si
+  # aspettano fino a tanti minuti in tutto, dicendolo.
+  outage_minutes: 60
+  max_continuation_attempts: 2                 # continuazioni di un'uscita troncata
+  # Fra i fornitori di uno stesso modello, prima il più economico: DeepSeek 1214 va da 0,10 a 3,65 $
+  # per milione di token scritti. Se è pieno, OpenRouter passa da solo al successivo: sui giudizi il
+  # 30% in meno, con gli stessi errori trovati. Altri valori: throughput, latency; senza, OpenRouter
+  # distribuisce le richieste.
+  provider_sort: "price"
+  # Mai un fornitore che costa più di tante volte il più economico. Lo sa anche il tetto di spesa,
+  # che prenota al prezzo più alto possibile: più è basso, più richieste vanno insieme.
+  max_price_ratio: 5
 
-# DeepSeek non offre embedding: viene usato BGE-M3 locale.
+# --- Tetto di spesa di ogni comando nel suo run (euro; 1 $ contato come 1 €) ---
+# Prima di ogni richiesta a pagamento si prenota una stima: byte del testo più un margine e
+# max_tokens, al prezzo più alto a cui può andare: listino pubblico di OpenRouter, fasce e provider
+# del modello. Se la spesa del comando nel run (anche quella dei suoi avvii precedenti in
+# calls.jsonl, per --resume; non quella degli altri comandi con lo stesso --run-id) più la
+# stima supera il tetto, la richiesta non parte e il comando esce con 5. Avviso all'80%.
+# Tetto di un comando: commands[comando], altrimenti default_eur; --budget-eur lo sostituisce
+# dalla riga di comando (write --resume RUN_ID --budget-eur N riprende un run fermato).
+# none, qui o in --budget-eur, è nessun tetto: a ogni euro speso un avviso, e basta.
+# La stima è larga (384000 token al prezzo massimo di DeepSeek, max_price_ratio, fanno 0,19 $):
+# vicino al tetto vanno poche richieste insieme, e le ultime non partono.
+# Riferimenti: una scheda al massimo del ragionamento 0,01 $ (383 paper: quasi 4 $); outline
+# 0,02 $, più meno di 0,01 $ per ognuno dei paper che somigliano meno agli altri (uno su dieci);
+# write lo dice prima di cominciare, e «paperhunter write --dry-run» ruolo per ruolo: per 342 paper e
+# 24000 parole fra 8 e 13 $.
+# Senza tetto resta un limite solo, fuori di qui: il credito della chiave di OpenRouter. Se finisce,
+# il comando si ferma (3), e write si riprende.
+budget:
+  default_eur: 3
+  commands:
+    write: 20
+    index: 2
+    cards: 6
+
+# --- Embedding (OpenRouter); dimensione: qdrant.embedding_dimension ---
 embedding:
-  provider: "huggingface"
-  huggingface_model: "BAAI/bge-m3"
-  dimension: 1024
+  provider: "openrouter"
+  model: "google/gemini-embedding-2"
 
 # --- GROBID (Docker) ---
 grobid:
   base_url: "http://localhost:8070"
+  expected_version: "0.8.2"                    # Con un'altra versione ingest non parte (exit 2)
   timeout: 120                                 # Timeout per singolo PDF (secondi)
-  batch_size: 10                               # PDF processati in parallelo
-  consolidate_header: true                     # Consolidamento header con citations
-  consolidate_citations: true                  # Consolidamento citazioni
-  include_raw_citations: true                  # Includere citazioni raw nel TEI-XML
+  max_retries: 2                               # Tentativi in più per PDF (timeout, 503, ...)
+  retry_wait: 5                                # Attesa prima del secondo tentativo, poi il doppio (s)
+  # PDF falliti di fila prima di fermarsi (exit 3). Se ne scade 1 su 4, com'è successo con
+  # timeout 120, 8 di fila per caso capitano in meno dell'1% degli ingest di 400 PDF.
+  breaker_failures: 8
   # Docker: docker run --rm -p 8070:8070 lfoppiano/grobid:0.8.2-full
 
-# --- Neo4j (Community Edition, opzionale) ---
-neo4j:
-  enabled: true                               # Impostare a true quando Neo4j è disponibile
-  uri: "bolt://localhost:7687"
-  username: "neo4j"
-  password: "password"                         # Cambiare in produzione
-  database: "neo4j"
-  # Docker: docker run --rm -p 7474:7474 -p 7687:7687 -e NEO4J_AUTH=neo4j/password neo4j:5-community
-
-# --- Qdrant (Vector DB locale, no server needed) ---
+# --- Qdrant: l'unica dimensione dei vettori (google/gemini-embedding-2) ---
 qdrant:
-  persist_dir: "./qdrant_db"                          # Storage locale su disco
-  collection_paper_chunks: "paper_chunks_bge_m3"
-  collection_l1_summaries: "l1_summaries_bge_m3"
-  collection_l2_summaries: "l2_summaries_bge_m3"
-  collection_l1_5_summaries: "l1_5_summaries_bge_m3"
-  collection_graph_communities: "graph_communities_bge_m3"
-  collection_figure_descriptions: "figure_descriptions_bge_m3"
-  embedding_dimension: 1024                    # BGE-M3 locale
-  distance_metric: "Cosine"                    # Cosine | Euclid | Dot
-
-# --- Semantic Scholar API ---
-semantic_scholar:
-  base_url: "https://api.semanticscholar.org/graph/v1"
-  rate_limit_rpm: 100                          # Richieste al minuto (free tier)
-  rate_limit_rpm_authenticated: 100            # Con API key
-  fields: "title,authors,year,venue,journal,citationCount,influentialCitationCount,fieldsOfStudy,publicationDate,externalIds,abstract,citationStyles"
-  search_fields: "title,authors,year,venue,externalIds,abstract,citationCount"
-  max_retries: 3
-  timeout: 30
-  cache_dir: "./cache/semantic_scholar"        # Cache locale risultati S2
+  embedding_dimension: 3072
 
 # --- Ingestion Pipeline ---
 ingestion:
   pdf_base_dir: "./scaricati"                       # Directory radice PDF categorizzati
-  hash_registry_path: "./data/hash_registry.json"
-  chunk_size: 1500                             # Token per chunk (approssimativo in caratteri)
-  chunk_overlap: 200                           # Overlap tra chunk consecutivi
-  batch_size: 10                               # PDF per batch durante ingestion
+  tei_dir: "./data/tei"                             # TEI di GROBID, riusati dagli ingest dopo
+  hash_registry_path: "./data/hash_registry.json"   # Registro della v3.6, letto da corpus migrate
   fallback_to_pymupdf: false                    # Fallback a PyMuPDF se GROBID fallisce
-  use_best_fit_packing: true                   # Best-fit bin packing post-segmentazione GROBID
-  papers_per_category: 5                       # Numero target di paper per categoria (usato per budget)
-  # Mapping nome cartella → nome categoria human-readable
+  # Come si chiama una cartella dei PDF nel catalogo, se il suo nome non basta (queste sono del
+  # corpus con cui il programma è nato)
   category_mapping:
     Prompt_injections1: "Prompt Injection"
     Hallucinations1: "LLM Hallucinations"
     Data_and_Model_Poisoning1: "Data and Model Poisoning"
     Adversarial_Code1: "Adversarial Attacks"
 
-# --- Hierarchical Summarization ---
-summarization:
-  l1_max_tokens: 2000                          # Max token per summary L1
-  l2_max_tokens: 6000                          # Max token per summary L2 (4-6k)
-  l2_invalidation_threshold: 1                 # Minimo nuovi paper per triggerare rigenerazione L2
-  use_pro_for_l1: false                        # V4 Flash con reasoning high
-  use_pro_for_l2: false                        # V4 Flash con reasoning high
-  allow_flash_fallback: false                   # Se false, insisti con Pro senza degradare a Flash
-  pro_max_retries: 6                           # Retry pazienti per Pro (delay lunghi)
-  pro_base_delay: 15                           # Delay base (sec) tra retry Pro
-  max_context_tokens: 150000                   # Budget token massimo per singola chiamata LLM
-  l1_target_chars_auto: true                   # Se true, calcola target L1 chars in base a papers_per_category
-  l1_min_chars: 2000                           # Floor: un L1 non sarà mai più corto di così
-  l2_recency_tiers:                            # Soglie di compressione per recency (anni fa)
-    full: 2                                    # Paper ≤2 anni: testo L1 completo
-    reduced: 4                                 # Paper 2-4 anni: ~70%
-    compressed: 999                            # Paper >4 anni: solo key_contributions + testing
+# --- Passaggi: le unità dell'indice (lunghezze in token stimati, 4 caratteri l'uno) ---
+# Cambiate le misure, il prossimo «ingest» rifà i documenti già fatti, dai TEI salvati.
+passages:
+  dir: "./data/passages"                       # Un file JSONL per documento
+  min_tokens: 300
+  target_tokens: 450
+  max_tokens: 600                              # Oltre va solo una frase che da sola è più lunga
 
-# --- Clustering (RAPTOR L1.5) ---
-clustering:
-  max_cluster_size: 20          # Massimo numero di paper per cluster L1.5
-  similarity_threshold: 0.75    # Soglia similarità coseno per il clustering
+# --- Indice dei passaggi (Qdrant locale, si rifà con «paperhunter index») ---
+index:
+  dir: "./data/qdrant_v4"
+  vectors_path: "./data/vectors.sqlite"        # I vettori pagati: non cancellarlo
 
-# Vision e figure da PDF sono disabilitate dal profilo DeepSeek-only.
+# --- Schede dei paper (una per lavoro, con «paperhunter cards») ---
+cards:
+  dir: "./data/cards"                          # Si pagano: non cancellarla
+  workers: 16                                  # Richieste insieme: una dura qualche minuto
+  thinking: true                               # Ragionamento del modello, per il solo ruolo cards
+  appendix: false                              # Dare al modello anche le appendici
+  # Impronte di prompt di prima, le cui schede valgono ancora, qualunque sia il tema di adesso: se lo
+  # cambi, vanno rifatte con «cards --force». Questa è del prompt fatto solo per la sicurezza degli
+  # LLM (card/1: si leggono come card/2).
+  accepted_prompts: ["10a5a2911ad66fde5f7e047fe8fb382f27d63b608e777274a507d3df8c02d8bd"]
 
-# --- Hybrid Retrieval ---
+# --- Catalogo del corpus (SQLite): lavori, documenti, chiavi ---
+catalog:
+  path: "./data/catalog.sqlite"
+
+# --- Resolver: le fonti bibliografiche (DBLP dal dump, Crossref, arXiv) ---
+resolve:
+  # DBLP conosce solo l'informatica. Si costruisce da https://dblp.org/xml/ (dblp.xml.gz e dblp.dtd,
+  # scaricati a mano) con:
+  #   python -m paperhunter.resolve.sources.dblp_dump dblp.xml.gz dblp.dtd
+  # Per un tema di un altro campo basta lasciarlo vuoto (""), anche solo nel corpus.yaml: le identità
+  # si verificano in Crossref e arXiv.
+  dblp_index: "./data/dblp.sqlite"
+  cache_path: "./cache/resolve.sqlite"         # Risposte di Crossref e arXiv
+  cache_days: 30                               # Dopo, si chiede di nuovo
+  # Nome della variabile d'ambiente (nel .env) con l'indirizzo e-mail da dichiarare a Crossref, che
+  # in cambio ammette più richieste. Senza, si usa l'accesso pubblico.
+  contact_env: "CROSSREF_MAILTO"
+
+# --- Ricerca: i due canali (vettori e BM25) si uniscono coi soli ranghi ---
 retrieval:
-  vector_weight: 0.6                           # Peso ricerca vettoriale in RRF
-  bm25_weight: 0.3                             # Peso BM25 in RRF
-  graph_weight: 0.1                            # Peso GraphRAG in RRF (se abilitato)
-  top_k_vector: 20                             # Candidati dalla ricerca vettoriale
-  top_k_bm25: 20                               # Candidati dal BM25
-  top_k_final: 10                              # Risultati finali dopo reranking
-  rerank_batch_size: 20                        # Max candidati per batch di reranking
-  bm25_index_path: "./data/bm25_index.pkl"
-  recency_boost: 0.1                           # Boost temporale post-RRF (0.0=disabilitato)
-  # --- Venue Ranking ---
-  venue_ranking_enabled: true                  # Abilita boost per venue autorevoli
-  venue_tier1_boost: 0.15                      # +0.15 per NeurIPS/ICML/ACL/IEEE S&P
-  venue_tier2_boost: 0.05                      # +0.05 per workshop ufficiali/AAAI
-  venue_tier3_penalty: 0.05                    # -0.05 per arXiv preprint
+  prefetch: 50                                 # Passaggi chiesti a ogni canale
+  rrf_k: 60                                    # Costante della fusione dei ranghi (RRF)
 
-# --- Agentic Writing Pipeline ---
+# --- Pipeline di scrittura (Writer ↔ Critic → Assembler) ---
 agents:
-  max_writer_iterations: 4                     # Max iterazioni writer↔critic per sezione (v3.6: 3→4)
-  min_section_words: 500                       # Minimo parole per sezione
-  max_section_words: 3000                      # Massimo parole per sezione
-  verification_threshold: 1.0                  # Tutte le citazioni devono risultare supportate
-  min_citations_per_section: 5                 # Copertura minima, senza sacrificare accuratezza
-  planner_model: "flash"                       # V4 Flash, reasoning high
-  writer_model: "flash"                        # V4 Flash, reasoning high
-  critic_model: "flash"                        # V4 Flash, reasoning high
-  assembler_model: "flash"                     # V4 Flash, reasoning high
-  writer_max_context_chars: 60000              # Max chars contesto per singola sezione writer
-  # This is a per-section budget. Dividing it by 11 left only ~5.4k chars,
-  # making the 5-distinct-source quality gate structurally impossible.
-  writer_budget_mode: "fixed"
-  # Retrieval is precomputed and diversified; one grounded call avoids
-  # repeated reasoning/tool turns and makes cost/output predictable.
-  writer_mode: "static"
-  # --- v3.6 Hardening (C4) ---
-  citation_whitelist_strict: true              # Writer rifiuta citazioni di paper non citable
-  critic_two_pass: true                        # Critic Pass 1 (atomic) + Pass 2 (holistic coherence)
-  critic_atomic_verification: true             # Verifica claim atomici quando disponibili in L1
-  use_cross_encoder_reranker: false            # Opzionale: cross-encoder per rerank top-20→10
-  cross_encoder_model: "BAAI/bge-reranker-v2-m3"
+  # Stesure di una sezione, la prima e le correzioni; poi le frasi che non vanno si tolgono. Il
+  # ciclo write↔verify si ferma comunque dopo 2 × max_writer_iterations + 2 giri.
+  max_writer_iterations: 4
+  min_citations_per_section: 5                 # Fonti distinte; meno se la sezione ha meno paper
+  writer_context_tokens: 80000                 # Schede e passaggi mostrati per ogni sezione
+  # Prima dei giudici si rileggono, due volte, ogni prima stesura e poi tutto il survey.
+  critic_two_pass: true
 
 # --- Output & Post-processing ---
 output:
-  base_dir: "./output"
-  versions_dir: "./output/versions"
-  checkpoints_dir: "./output/.checkpoints"
-  provenance_dir: "./output/provenance"
+  base_dir: "./output"                         # Il survey sta nel suo run: runs/<id>/survey/
+  title: "A Comprehensive Survey on Security Challenges in Large Language Models"  # vuoto: dal tema
   latex_template: "acl"                        # acl | ieeetran | plain
-  generate_latex: true
-  generate_bibtex: true
-  generate_provenance_json: true
+  generate_latex: true                         # survey.tex accanto a survey.md
 
-# --- Search (legacy PaperHunter) ---
+# --- Search ---
+# Dove si cercano i paper. arxiv: solo preprint. openalex: ogni disciplina, solo ciò che ha un PDF
+# libero; senza chiave dà un centinaio di domande al giorno, con OPENALEX_API_KEY nel .env dieci
+# volte tanto. semantic_scholar: solo con SEMANTIC_SCHOLAR_API_KEY. huggingface: solo machine
+# learning. Un paper trovato da più di una si tiene una volta sola.
 search:
-  max_results_per_source: 20
-  default_categories:
-    - "cs.CL"
-    - "cs.AI"
-    - "cs.CR"
-    - "cs.LG"
+  sources: ["arxiv", "openalex", "semantic_scholar"]
+  max_results_per_source: 50                    # per ogni domanda (al più 100)
+  arxiv_categories: []                          # vuoto: tutte; per limitarsi, es. ["cs.CL", "cs.CR"]
+  checkpoint_dir: "./cache/search_checkpoints"  # Una ricerca per file; li legge anche corpus migrate
 
 # --- Download ---
 download:
   download_dir: "./scaricati"
-  timeout: 30
-  headless: true
-  request_delay: 1.0
-  playwright_delay: 2.0
+  timeout: 30                                  # secondi senza ricevere niente
+  request_delay: 1.0                           # secondi fra due richieste allo stesso sito
+  together: 6                                  # paper scaricati insieme, ognuno da un sito diverso
 
 # --- Rate Limiting Globale ---
 rate_limiting:
-  semantic_scholar_rpm: 100
-  grobid_concurrent: 5                         # Richieste GROBID concorrenti
-
-# Filtro e analisi immagini disabilitati dal profilo DeepSeek-only.
+  grobid_concurrent: 4                         # PDF mandati a GROBID insieme
 
 # --- Logging ---
 logging:
   level: "INFO"                                # DEBUG | INFO | WARNING | ERROR
   rich_enabled: true                           # Usa rich per output formattato
   log_file: "./logs/paperhunter.log"           # File di log (opzionale, stringa vuota per disabilitare)
-  show_progress_bars: true                     # Progress bar con rich/tqdm
+  show_progress_bars: true                     # Barre di avanzamento
 
-# --- Self-Evolution (Lessons from Failures) ---
-evolution:
-  enabled: true                                 # Abilita sistema di self-evolution (false = nessun overhead)
-  lessons_path: "./data/evolution/lessons.jsonl"  # File JSONL append-only per le lezioni
-  half_life_days: 30.0                           # Decadimento esponenziale peso lezioni (giorni)
-  expiry_days: 90.0                              # Rimozione lezioni più vecchie di N giorni
-  max_overlay_lessons: 5                         # Massimo lezioni iniettate per prompt
-  max_overlay_chars: 2000                        # Lunghezza massima overlay in caratteri
-  auto_prune: true                               # Prune automatico lezioni scadute a ogni record()
-
-# Generazione figure disabilitata dal profilo DeepSeek-only.
-
-# --- Skill Injection (Prompt Overlay persistenti) ---
-skills:
-  enabled: true                                      # Abilita skill persistenti nei prompt
-  skills_dir: "./data/skills"                        # Directory file .md skill
-  max_total_chars: 4000                              # Lunghezza massima totale skill
-
-# --- Citability / Two-Tier Corpus (v3.6) ---
-# Determina quali paper possono essere citati nel survey.
-# Tutti i paper vengono ingeriti per alimentare retrieval/L1/L1.5/L2,
-# ma solo `is_citable=True` finiscono in references.bib e nella whitelist writer.
+# --- Citazioni: che cosa pretende l'export finale ---
+# Ogni opera citata deve avere un record verificato (DBLP, Crossref o arXiv) in
+# references_dblp_manifest.json e una voce BibTeX uguale a quella verificata.
 citability:
-  require_dblp: true                                 # Solo paper bibtex_source='dblp' sono citable
-  allow_s2_high_conf: false                          # Permetti S2 ad alta confidenza come citable
-  s2_min_citation_count: 50                          # Citazioni S2 minime per 'high_conf'
-  write_uncited_audit_bib: true                      # Salva references_uncited.bib parallelo
-  propagate_to_chunks: true                          # is_citable nei payload Qdrant per filtri
-  verify_each_source: true                           # Verifica individuale del record DBLP
-  fail_closed_on_dblp_error: true                    # Nessun fallback citable se DBLP non risponde
-  minimum_title_similarity: 0.90                     # Match conservativo del titolo
-  require_author_match: true                         # Almeno un autore deve coincidere
-  require_exact_year: true                           # Anno identico quando disponibile
-  final_latex_fail_on_error: true                    # Blocca LaTeX se una citazione non è perfetta
+  require_dblp: false                                # true: write parte solo se sono tutte in DBLP
+  final_latex_fail_on_error: true                    # Blocca LaTeX se una citazione non è a posto
+
+# --- Struttura del survey ---
+structure:
+  body_words: 14000                            # Parole del corpo, divise tra le sottosezioni secondo i paper

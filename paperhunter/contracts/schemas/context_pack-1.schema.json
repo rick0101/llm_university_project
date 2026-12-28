@@ -1,0 +1,388 @@
+{
+  "$defs": {
+    "ContextBlock": {
+      "additionalProperties": false,
+      "description": "Un blocco del pack: un'opera, con l'intestazione dal catalogo e le unità di evidenza.",
+      "properties": {
+        "authors": {
+          "description": "Autori (dal catalogo)",
+          "items": {
+            "type": "string"
+          },
+          "title": "Authors",
+          "type": "array"
+        },
+        "card_view": {
+          "anyOf": [
+            {
+              "enum": [
+                "compact",
+                "full"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Vista della scheda",
+          "title": "Card View"
+        },
+        "first_public_date": {
+          "anyOf": [
+            {
+              "format": "date",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Prima data pubblica",
+          "title": "First Public Date"
+        },
+        "key": {
+          "anyOf": [
+            {
+              "pattern": "^[^\\s\\[\\];,]{1,128}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Chiave, solo se l'opera è ESATTA",
+          "title": "Key"
+        },
+        "priority": {
+          "description": "Priorità",
+          "enum": [
+            "primary",
+            "secondary",
+            "outlier"
+          ],
+          "title": "Priority",
+          "type": "string"
+        },
+        "title": {
+          "description": "Titolo (dal catalogo)",
+          "title": "Title",
+          "type": "string"
+        },
+        "units": {
+          "description": "Unità di evidenza",
+          "items": {
+            "$ref": "#/$defs/EvidenceUnit"
+          },
+          "title": "Units",
+          "type": "array"
+        },
+        "work_id": {
+          "description": "Opera del blocco",
+          "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+          "title": "Work Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "work_id",
+        "title",
+        "priority"
+      ],
+      "title": "ContextBlock",
+      "type": "object"
+    },
+    "DroppedItem": {
+      "additionalProperties": false,
+      "description": "Un elemento tolto dal pack, con la componente e il motivo.",
+      "properties": {
+        "component": {
+          "description": "Componente del pack",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Component",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Motivo",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Reason",
+          "type": "string"
+        },
+        "work_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Opera, se l'elemento ne ha una",
+          "title": "Work Id"
+        }
+      },
+      "required": [
+        "component",
+        "reason"
+      ],
+      "title": "DroppedItem",
+      "type": "object"
+    },
+    "EvidenceUnit": {
+      "additionalProperties": false,
+      "description": "Una frase di un documento del corpus mostrata come evidenza, identificata da\n``(doc_id, sid)`` e fissata dall'hash del testo.",
+      "properties": {
+        "chunk_id": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{16}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Passaggio che contiene la frase",
+          "title": "Chunk Id"
+        },
+        "cites": {
+          "description": "Opere risolte dai callout della frase",
+          "items": {
+            "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+            "type": "string"
+          },
+          "title": "Cites",
+          "type": "array"
+        },
+        "doc_id": {
+          "description": "Documento della frase",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Doc Id",
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/SentenceRole",
+          "description": "Ruolo di attribuzione della frase"
+        },
+        "section_role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SectionRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Ruolo della sezione"
+        },
+        "sid": {
+          "description": "Frase nel documento",
+          "pattern": "^s[1-9][0-9]*$",
+          "title": "Sid",
+          "type": "string"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Testo della frase, se mostrato",
+          "title": "Text"
+        },
+        "text_sha256": {
+          "description": "SHA-256 del testo UTF-8 della frase (gate)",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Text Sha256",
+          "type": "string"
+        },
+        "work_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Opera del documento",
+          "title": "Work Id"
+        }
+      },
+      "required": [
+        "doc_id",
+        "sid",
+        "role",
+        "text_sha256"
+      ],
+      "title": "EvidenceUnit",
+      "type": "object"
+    },
+    "NotShown": {
+      "additionalProperties": false,
+      "description": "Un'opera richiesta ma non mostrata nel pack.",
+      "properties": {
+        "reason": {
+          "description": "Motivo (oggi solo budget)",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Reason",
+          "type": "string"
+        },
+        "work_id": {
+          "description": "Opera non mostrata",
+          "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+          "title": "Work Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "work_id",
+        "reason"
+      ],
+      "title": "NotShown",
+      "type": "object"
+    },
+    "SectionRole": {
+      "description": "Ruolo della sezione da cui viene un passaggio (``other`` = non classificabile).",
+      "enum": [
+        "abstract",
+        "introduction",
+        "related",
+        "background",
+        "method",
+        "experiments",
+        "results",
+        "discussion",
+        "limitations",
+        "conclusion",
+        "appendix",
+        "caption",
+        "table",
+        "other"
+      ],
+      "title": "SectionRole",
+      "type": "string"
+    },
+    "SentenceRole": {
+      "description": "Ruolo di attribuzione di una frase del documento (AIM non esiste: si legge OWN).",
+      "enum": [
+        "OWN",
+        "REPORTED",
+        "MIXED",
+        "BACKGROUND"
+      ],
+      "title": "SentenceRole",
+      "type": "string"
+    }
+  },
+  "$id": "paperhunter:context_pack/1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "``context_pack/1``: il contesto preparato per un'unità di scrittura.\n\n``carrier_resolved_work_ids`` è contenuto nei ``cites`` delle unità REPORTED\nmostrate: non può allargare la whitelist oltre ciò che è mostrato. L'intersezione col\ncatalogo ESATTO la fa chi legge il pack.",
+  "properties": {
+    "blocks": {
+      "description": "Blocchi mostrati, in ordine",
+      "items": {
+        "$ref": "#/$defs/ContextBlock"
+      },
+      "title": "Blocks",
+      "type": "array"
+    },
+    "call_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Chiamata LLM che ha usato il pack",
+      "title": "Call Id"
+    },
+    "carrier_resolved_work_ids": {
+      "description": "Opere risolte dai callout delle frasi REPORTED mostrate",
+      "items": {
+        "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+        "type": "string"
+      },
+      "title": "Carrier Resolved Work Ids",
+      "type": "array"
+    },
+    "dropped": {
+      "description": "Elementi tolti",
+      "items": {
+        "$ref": "#/$defs/DroppedItem"
+      },
+      "title": "Dropped",
+      "type": "array"
+    },
+    "not_shown": {
+      "description": "Opere non mostrate",
+      "items": {
+        "$ref": "#/$defs/NotShown"
+      },
+      "title": "Not Shown",
+      "type": "array"
+    },
+    "run_id": {
+      "description": "Run",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "title": "Run Id",
+      "type": "string"
+    },
+    "schema": {
+      "const": "context_pack/1",
+      "default": "context_pack/1",
+      "title": "Schema",
+      "type": "string"
+    },
+    "shown_chunk_ids": {
+      "description": "Passaggi mostrati",
+      "items": {
+        "pattern": "^[0-9a-f]{16}$",
+        "type": "string"
+      },
+      "title": "Shown Chunk Ids",
+      "type": "array"
+    },
+    "tokens": {
+      "additionalProperties": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "description": "Token per componente, con la chiave 'total'",
+      "title": "Tokens",
+      "type": "object"
+    },
+    "unit_id": {
+      "description": "Unità di scrittura",
+      "pattern": "^[A-Za-z0-9_.:/-]{1,128}$",
+      "title": "Unit Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "unit_id",
+    "blocks",
+    "tokens",
+    "schema"
+  ],
+  "title": "ContextPack",
+  "type": "object"
+}

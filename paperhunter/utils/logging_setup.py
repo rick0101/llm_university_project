@@ -1,36 +1,21 @@
-"""
-Logging professionale con Rich + tqdm per PaperHunter v2.
+"""Il logging della CLI, le barre di avanzamento e i messaggi a video (``logging`` di config.yaml).
 
-Fornisce:
-- RichHandler come handler principale (output formattato con colori, timestamp, livello)
-- Progress bar helper per operazioni batch (Rich progress)
-- Tabelle riassuntive per statistiche (Rich table)
-- Livelli configurabili da config.yaml
-
-Uso:
-    from paperhunter.utils.logging_setup import get_logger, progress_bar, print_table
-
-    logger = get_logger(__name__)
-    logger.info("Ingestion avviata")
-
-    # Progress bar per batch
-    for item in progress_bar(items, description="Processing PDFs"):
-        process(item)
-
-    # Tabella riassuntiva
-    print_table("Statistiche", {"Processati": 100, "Errori": 2})
+Nessun testo si legge come formato di Rich: i messaggi nominano chiavi (``[smith2023attack]``) e
+citano i paper (``[/INST]``), che Rich prenderebbe per comandi suoi, togliendoli dal messaggio o
+sollevando ``MarkupError``.
 """
 
 from __future__ import annotations
 
 import logging
 import sys
-from contextlib import contextmanager
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional, Sequence
+from typing import Any, Optional
 
 from rich.console import Console
 from rich.logging import RichHandler
+from rich.panel import Panel
 from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
@@ -42,237 +27,110 @@ from rich.progress import (
     TimeRemainingColumn,
 )
 from rich.table import Table
-from rich.panel import Panel
 from rich.text import Text
 
-# Console globale Rich (riusata ovunque)
 console = Console(stderr=True)
 
-# Flag per evitare doppia inizializzazione
+_PLAIN = logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+                           datefmt="%Y-%m-%d %H:%M:%S")
 _initialized = False
 
 
-def setup_logging(
-    level: str = "INFO",
-    rich_enabled: bool = True,
-    log_file: str = "",
-) -> None:
-    """Configura il logging globale dell'applicazione.
+def setup_logging(level: str | None = None) -> None:
+    """Configura il logging una volta sola, come dice la config; ``level`` vale più del suo.
 
-    Args:
-        level: Livello di log (DEBUG, INFO, WARNING, ERROR, CRITICAL).
-        rich_enabled: Se True, usa RichHandler per output formattato.
-        log_file: Percorso al file di log (stringa vuota = nessun file).
+    Un file di log che non si può scrivere è un avviso: il comando gira lo stesso.
     """
     global _initialized
     if _initialized:
         return
     _initialized = True
+    from paperhunter.config import settings
 
-    root_logger = logging.getLogger()
-    root_logger.setLevel(getattr(logging, level.upper(), logging.INFO))
-
-    # Rimuovi handler esistenti
-    root_logger.handlers.clear()
-
-    if rich_enabled:
-        handler = RichHandler(
-            console=console,
-            show_time=True,
-            show_path=True,
-            show_level=True,
-            rich_tracebacks=True,
-            tracebacks_show_locals=False,
-            markup=True,
-        )
+    if settings.logging.rich_enabled:
+        handler: logging.Handler = RichHandler(console=console, rich_tracebacks=True, markup=False)
         handler.setFormatter(logging.Formatter("%(message)s"))
     else:
         handler = logging.StreamHandler(sys.stderr)
-        handler.setFormatter(
-            logging.Formatter(
-                "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-                datefmt="%Y-%m-%d %H:%M:%S",
-            )
-        )
+        handler.setFormatter(_PLAIN)
+    root = logging.getLogger()
+    root.setLevel(level or settings.logging.level)
+    root.handlers = [handler]
 
-    root_logger.addHandler(handler)
+    if settings.logging.log_file:
+        path = Path(settings.logging.log_file)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            to_file = logging.FileHandler(path, encoding="utf-8")
+        except OSError as exc:
+            root.warning("Nessun file di log (%s)", exc)
+        else:
+            to_file.setFormatter(_PLAIN)
+            root.addHandler(to_file)
 
-    # File handler opzionale
-    if log_file:
-        log_path = Path(log_file)
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.FileHandler(log_path, encoding="utf-8")
-        file_handler.setFormatter(
-            logging.Formatter(
-                "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-                datefmt="%Y-%m-%d %H:%M:%S",
-            )
-        )
-        file_handler.setLevel(logging.DEBUG)  # File: tutto
-        root_logger.addHandler(file_handler)
-
-    # Silenzia logger rumorosi
-    for noisy in ("httpx", "httpcore", "urllib3", "asyncio", "qdrant_client"):
+    # «openai» a DEBUG scrive le richieste intere: i testi dei paper finirebbero nel log.
+    for noisy in ("openai", "httpx", "httpcore", "urllib3", "asyncio", "qdrant_client"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def get_logger(name: str) -> logging.Logger:
-    """Ottieni un logger configurato per il modulo indicato.
-
-    Se il logging non è ancora stato inizializzato, lo inizializza con i
-    valori di default dal config.yaml.
-
-    Args:
-        name: Nome del modulo (tipicamente __name__).
-
-    Returns:
-        Logger configurato.
-    """
-    if not _initialized:
-        try:
-            from paperhunter.config import settings
-            setup_logging(
-                level=settings.logging.level,
-                rich_enabled=settings.logging.rich_enabled,
-                log_file=settings.logging.log_file,
-            )
-        except Exception:
-            setup_logging()  # Fallback con defaults
-
+    """Il logger di un modulo, col logging configurato."""
+    setup_logging()
     return logging.getLogger(name)
 
 
-def progress_bar(
-    iterable: Iterable,
-    description: str = "Processing",
-    total: Optional[int] = None,
-) -> Iterable:
-    """Wrapper per progress bar Rich su un iterabile.
+def progress_bar(iterable: Iterable, description: str, total: Optional[int] = None) -> Iterator:
+    """Gli elementi di ``iterable``, con una barra di avanzamento (se la config la vuole)."""
+    from paperhunter.config import settings
 
-    Args:
-        iterable: L'iterabile su cui iterare.
-        description: Descrizione mostrata accanto alla barra.
-        total: Numero totale di elementi (auto-rilevato se possibile).
-
-    Returns:
-        Iterabile wrappato con progress bar.
-    """
-    try:
-        from paperhunter.config import settings
-        show = settings.logging.show_progress_bars
-    except Exception:
-        show = True
-
-    if not show:
+    if not settings.logging.show_progress_bars:
         yield from iterable
         return
-
     if total is None and hasattr(iterable, "__len__"):
         total = len(iterable)
-
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[bold blue]{task.description}"),
-        BarColumn(bar_width=40),
-        MofNCompleteColumn(),
-        TaskProgressColumn(),
-        TimeElapsedColumn(),
-        TimeRemainingColumn(),
-        console=console,
-        transient=False,
-    ) as progress:
-        task_id = progress.add_task(description, total=total)
+    with Progress(SpinnerColumn(), TextColumn("[bold blue]{task.description}"),
+                  BarColumn(bar_width=40), MofNCompleteColumn(), TaskProgressColumn(),
+                  TimeElapsedColumn(), TimeRemainingColumn(), console=console) as progress:
+        task = progress.add_task(description, total=total)
         for item in iterable:
             yield item
-            progress.advance(task_id)
+            progress.advance(task)
 
 
-@contextmanager
-def progress_context(description: str = "Processing", total: Optional[int] = None) -> Iterator:
-    """Context manager per progress bar manuale (quando serve update esplicito).
-
-    Uso:
-        with progress_context("Ingesting PDFs", total=100) as (progress, task_id):
-            for pdf in pdfs:
-                process(pdf)
-                progress.advance(task_id)
-
-    Args:
-        description: Descrizione della barra.
-        total: Numero totale di step.
-
-    Yields:
-        Tupla (Progress, task_id) per controllo manuale.
-    """
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[bold blue]{task.description}"),
-        BarColumn(bar_width=40),
-        MofNCompleteColumn(),
-        TaskProgressColumn(),
-        TimeElapsedColumn(),
-        TimeRemainingColumn(),
-        console=console,
-        transient=False,
-    ) as progress:
-        task_id = progress.add_task(description, total=total)
-        yield progress, task_id
-
-
-def print_table(
-    title: str,
-    data: dict[str, Any] | list[dict[str, Any]],
-    columns: Optional[Sequence[str]] = None,
-) -> None:
-    """Stampa una tabella formattata con Rich.
-
-    Args:
-        title: Titolo della tabella.
-        data: Dizionario {chiave: valore} per tabella a 2 colonne,
-              oppure lista di dizionari per tabella multi-colonna.
-        columns: Nomi delle colonne (auto-rilevati se non specificati).
-    """
-    table = Table(title=title, show_header=True, header_style="bold magenta")
-
+def print_table(title: str, data: dict[str, Any] | list[dict[str, Any]]) -> None:
+    """Una tabella: campo e valore per un dizionario, una colonna per chiave per una lista."""
+    table = Table(title=Text(title), header_style="bold magenta")
     if isinstance(data, dict):
-        table.add_column("Campo", style="cyan", no_wrap=True)
-        table.add_column("Valore", style="green")
-        for key, value in data.items():
-            table.add_row(str(key), str(value))
-    elif isinstance(data, list) and data:
-        cols = columns or list(data[0].keys())
-        for col in cols:
-            table.add_column(col, style="cyan")
-        for row in data:
-            table.add_row(*[str(row.get(c, "")) for c in cols])
+        columns, rows = ["Campo", "Valore"], [list(pair) for pair in data.items()]
     else:
-        table.add_column("Info")
-        table.add_row("Nessun dato")
-
+        columns = list(data[0]) if data else ["Nessun dato"]
+        rows = [[row.get(name, "") for name in columns] for row in data]
+    for name in columns:
+        table.add_column(Text(name), style="cyan")
+    for row in rows:
+        table.add_row(*(Text(str(value)) for value in row))
     console.print(table)
 
 
 def print_panel(title: str, content: str, style: str = "bold green") -> None:
-    """Stampa un pannello formattato con Rich.
-
-    Args:
-        title: Titolo del pannello.
-        content: Contenuto testuale.
-        style: Stile Rich del bordo.
-    """
-    console.print(Panel(content, title=title, border_style=style))
+    """Un riquadro."""
+    console.print(Panel(Text(content), title=Text(title), border_style=style))
 
 
 def print_success(message: str) -> None:
-    """Stampa un messaggio di successo."""
-    console.print(f"[bold green]✓[/bold green] {message}")
+    """Un passo riuscito."""
+    _say("✓", "bold green", message)
 
 
 def print_error(message: str) -> None:
-    """Stampa un messaggio di errore."""
-    console.print(f"[bold red]✗[/bold red] {message}")
+    """Un errore."""
+    _say("✗", "bold red", message)
 
 
 def print_warning(message: str) -> None:
-    """Stampa un messaggio di warning."""
-    console.print(f"[bold yellow]⚠[/bold yellow] {message}")
+    """Un avviso."""
+    _say("⚠", "bold yellow", message)
+
+
+def _say(sign: str, style: str, message: str) -> None:
+    console.print(Text.assemble((sign, style), " ", message))

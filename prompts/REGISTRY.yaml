@@ -1,0 +1,95 @@
+# I testi dati ai modelli: in che file sta ogni blocco, e a che versione è.
+# Lo legge paperhunter/utils/prompt_loader.py.
+#
+#   file:    il file di prompts/ che contiene il blocco, sotto il titolo "# CHIAVE"
+#   status:  active, o placeholder (un blocco ancora vuoto)
+#   version: cresce a ogni modifica del testo; con lei si aggiorna l'impronta sha256 che sta in
+#            tests/test_prompt_registry.py
+#
+# Chi aggiunge o toglie un blocco, o un file, lo fa anche qui.
+
+version: 1
+
+files:
+  - writer_core.md
+  - planner.md
+  - critic.md
+  - cards.md
+  - search.md
+
+blocks:
+  # --- writer_core.md ---
+  WRITER_PROMPT:
+    {file: writer_core.md, status: active, version: 13}
+  WRITER_INTRODUCTION:
+    {file: writer_core.md, status: active, version: 5}
+  WRITER_CHALLENGES:
+    {file: writer_core.md, status: active, version: 6}
+  WRITER_CONCLUSION:
+    {file: writer_core.md, status: active, version: 7}
+  WRITER_DRAFT:
+    {file: writer_core.md, status: active, version: 6}
+  WRITER_CLOSING:
+    {file: writer_core.md, status: active, version: 5}
+  WRITER_PLAN:
+    {file: writer_core.md, status: active, version: 7}
+  WRITER_PARAGRAPH:
+    {file: writer_core.md, status: active, version: 4}
+  WRITER_CHOICE:
+    {file: writer_core.md, status: active, version: 6}
+  WRITER_PROBLEMS:
+    {file: writer_core.md, status: active, version: 1}
+  WRITER_PROBLEM:
+    {file: writer_core.md, status: active, version: 1}
+  WRITER_LESSONS:
+    {file: writer_core.md, status: active, version: 1}
+  WRITER_LESSON:
+    {file: writer_core.md, status: active, version: 1}
+  WRITER_ADVICE:
+    {file: writer_core.md, status: active, version: 1}
+  WRITER_ROW:
+    {file: writer_core.md, status: active, version: 2}
+  WRITER_REVISION:
+    {file: writer_core.md, status: active, version: 7}
+  WRITER_MENDING:
+    {file: writer_core.md, status: active, version: 2}
+  ABSTRACT_PROMPT:
+    {file: writer_core.md, status: active, version: 6}
+  ABSTRACT_DRAFT:
+    {file: writer_core.md, status: active, version: 1}
+  WRITER_CONTEXT_FORMAT:
+    {file: writer_core.md, status: active, version: 9}
+
+  # --- planner.md ---
+  PLANNER_DIFFERENCE:
+    {file: planner.md, status: active, version: 1}
+  PLANNER_PROMPT:
+    {file: planner.md, status: active, version: 7}
+  PLANNER_RETRY:
+    {file: planner.md, status: active, version: 1}
+
+  # --- critic.md ---
+  VERIFICATION_PROMPT:
+    {file: critic.md, status: active, version: 12}
+  COHERENCE_PROMPT:
+    {file: critic.md, status: active, version: 6}
+  READER_PROMPT:
+    {file: critic.md, status: active, version: 4}
+  WHOLE_PROMPT:
+    {file: critic.md, status: active, version: 1}
+  WHOLE_CHECK:
+    {file: critic.md, status: active, version: 1}
+
+  # --- cards.md ---
+  CARDS:
+    {file: cards.md, status: active, version: 2}
+  CARDS_RETRY:
+    {file: cards.md, status: active, version: 1}
+
+  # --- search.md ---
+  SEARCH_PLAN:
+    {file: search.md, status: active, version: 1}
+  SEARCH_MORE:
+    {file: search.md, status: active, version: 1}
+  RELEVANCE:
+    {file: search.md, status: active, version: 1}

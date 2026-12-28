@@ -1,929 +1,482 @@
-"""
-Test per agents/assembler_agent.py — Agent 4: Final Assembler & Versioner.
-
-Test offline (mock LLM) che verificano:
-1. Formattazione overview sezioni per prompt
-2. Formattazione summary sezioni per prompt
-3. Estrazione key findings
-4. Estrazione citazioni dal testo
-5. Finalizzazione sezioni (status → FINALIZED)
-6. Versioning (_get_next_version_number, _get_version_dir)
-7. Slugify per anchor links
-8. Changelog manuale
-9. generate_abstract con mock
-10. generate_introduction con mock
-11. generate_conclusion con mock
-12. assemble_document
-13. generate_bibliography con mock master .bib
-14. create_version
-15. assemble_paper completo con mock
-16. assemble nodo LangGraph
-17. get_assembly_stats
-18. Serializzazione e round-trip
-
-Esecuzione:
-    python test_assembler_agent.py
-"""
+"""Il survey finito: l'abstract verificato, il documento, la bozza, i file nel run."""
 
 from __future__ import annotations
 
 import json
 import os
-import sys
-import tempfile
-from datetime import datetime
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+import re
 
-# Aggiungi il progetto al path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import pytest
 
+import paperhunter.config as cfg
+from paperhunter import runs
+from paperhunter.agents import abstract, assembler_agent
+from paperhunter.agents.state import (
+    SectionDraft,
+    SectionOutline,
+    SectionStatus,
+    create_initial_state,
+)
+from paperhunter.catalog.store import Catalog
+from paperhunter.errors import LLMUnavailable
+from paperhunter.postprocessing import survey_files
+from paperhunter.postprocessing.latex_exporter import markdown_to_latex
+from tests.test_context import survey  # noqa: F401
+from tests.test_index import index, model  # noqa: F401
+from tests.test_ingest import corpus, grobid  # noqa: F401
+from tests.writing_fakes import Llm, everywhere
 
-def _create_mock_state(
-    include_sections: bool = True,
-    include_outline: bool = True,
-    include_verifications: bool = False,
-    include_l2: bool = False,
-) -> dict:
-    """Crea un SurveyState di test con sezioni finte."""
-    from paperhunter.agents.state import (
-        CitationRecord,
-        SectionDraft,
-        SectionOutline,
-        SectionStatus,
-        SurveyState,
-        VerificationResult,
-        create_initial_state,
-    )
-    from paperhunter.models import SurveyVersion, L2Summary
+SAID = ("A gradient builds the suffix, and it reaches 88% on two models [Zou_2023_GCG:s1].",
+        "Filters stop 45% of the prompts [Li_2024_Filter:s4], but only the known ones.",
+        "What is still open is how the two behave together.")
 
-    # Outline
-    outline = []
-    if include_outline:
-        outline = [
-            SectionOutline(
-                key="abstract", title="Abstract", order=0,
-                section_type="abstract", description="Paper abstract",
-                target_length_words=250,
-            ),
-            SectionOutline(
-                key="introduction", title="Introduction", order=1,
-                section_type="introduction", description="Introduction and motivation",
-                target_length_words=1000, related_categories=["Prompt Injection"],
-            ),
-            SectionOutline(
-                key="prompt_injection", title="Prompt Injection Attacks", order=2,
-                section_type="body", description="Overview of prompt injection attacks",
-                target_length_words=2000, related_categories=["Prompt Injection"],
-                key_topics=["direct injection", "indirect injection"],
-            ),
-            SectionOutline(
-                key="adversarial_attacks", title="Adversarial Attacks", order=3,
-                section_type="body", description="Adversarial attack methods on LLMs",
-                target_length_words=2000, related_categories=["Adversarial Attacks"],
-                key_topics=["GCG", "AutoDAN"],
-            ),
-            SectionOutline(
-                key="testing_methodologies", title="Testing Methodologies", order=4,
-                section_type="testing", description="Overview of testing methods",
-                target_length_words=1500,
-                related_categories=["Prompt Injection", "Adversarial Attacks"],
-            ),
-            SectionOutline(
-                key="conclusion", title="Conclusion and Future Work", order=5,
-                section_type="conclusion", description="Conclusions and future directions",
-                target_length_words=800,
-            ),
-        ]
 
-    # Sezioni scritte
-    sections = {}
-    if include_sections:
-        sections = {
-            "introduction": SectionDraft(
-                section_key="introduction", title="Introduction",
-                text="Large Language Models have transformed NLP tasks. "
-                     "However, they introduce security risks [Greshake_2023_LLM]. "
-                     "This survey reviews the landscape of LLM security threats "
-                     "and defense mechanisms [Zou_2023_GCG].",
-                citations=[
-                    CitationRecord(bibtex_key="Greshake_2023_LLM", claim="security risks"),
-                    CitationRecord(bibtex_key="Zou_2023_GCG", claim="defense mechanisms"),
-                ],
-                word_count=30, status=SectionStatus.VERIFIED, iteration=1,
-                drafted_at=datetime.now(),
-            ),
-            "prompt_injection": SectionDraft(
-                section_key="prompt_injection",
-                title="Prompt Injection Attacks",
-                text="Prompt injection attacks exploit the way LLMs process "
-                     "mixed instructions and data [Greshake_2023_LLM]. "
-                     "Perez and Ribeiro demonstrated that these attacks can "
-                     "compromise production systems [Perez_2022_Ignore]. "
-                     "Recent work by Lee et al. proposed PromptShield "
-                     "as a defense [Lee_2025_PromptShield].",
-                citations=[
-                    CitationRecord(bibtex_key="Greshake_2023_LLM"),
-                    CitationRecord(bibtex_key="Perez_2022_Ignore"),
-                    CitationRecord(bibtex_key="Lee_2025_PromptShield"),
-                ],
-                word_count=45, status=SectionStatus.VERIFIED, iteration=2,
-                drafted_at=datetime.now(),
-            ),
-            "adversarial_attacks": SectionDraft(
-                section_key="adversarial_attacks",
-                title="Adversarial Attacks",
-                text="Zou et al. introduced the GCG attack, which uses "
-                     "gradient-based optimization to generate adversarial "
-                     "suffixes [Zou_2023_GCG]. AutoDAN further automated "
-                     "the process [Liu_2024_AutoDAN].",
-                citations=[
-                    CitationRecord(bibtex_key="Zou_2023_GCG"),
-                    CitationRecord(bibtex_key="Liu_2024_AutoDAN"),
-                ],
-                word_count=30, status=SectionStatus.VERIFIED, iteration=1,
-                drafted_at=datetime.now(),
-            ),
-            "testing_methodologies": SectionDraft(
-                section_key="testing_methodologies",
-                title="Testing Methodologies",
-                text="Testing LLM security requires specialized benchmarks. "
-                     "AdvBench provides a standardized dataset [Zou_2023_GCG]. "
-                     "HarmBench extends this with more categories [Mazeika_2024_HarmBench].",
-                citations=[
-                    CitationRecord(bibtex_key="Zou_2023_GCG"),
-                    CitationRecord(bibtex_key="Mazeika_2024_HarmBench"),
-                ],
-                word_count=25, status=SectionStatus.DRAFTED, iteration=1,
-                drafted_at=datetime.now(),
-            ),
-        }
+def unit(key: str, **fields) -> SectionOutline:
+    return SectionOutline(**{"key": key, "title": key.title(), "order": 0} | fields)
 
-    # L2 summaries
-    l2_summaries = []
-    if include_l2:
-        l2_summaries = [
-            L2Summary(
-                category="Prompt Injection",
-                paper_ids=["p1", "p2", "p3"],
-                paper_count=3,
-                temporal_trends="Evolution from 2022 to 2025 shows increasing sophistication.",
-                taxonomy="Direct injection, indirect injection, multi-turn attacks.",
-                open_gaps="Defense against adaptive attacks remains an open challenge.",
-                testing_overview="ASR, detection rate, F1 score are common metrics.",
-                synthesis="Prompt injection is the most studied threat vector.",
-            ),
-            L2Summary(
-                category="Adversarial Attacks",
-                paper_ids=["p4", "p5"],
-                paper_count=2,
-                temporal_trends="Gradient-based attacks emerged in 2023.",
-                taxonomy="White-box vs black-box attacks.",
-                open_gaps="Transferability across model families needs more study.",
-                testing_overview="AdvBench and HarmBench are standard benchmarks.",
-                synthesis="Adversarial robustness is a critical concern.",
-            ),
-        ]
 
-    # Verifications
-    verifications = {}
-    if include_verifications:
-        verifications = {
-            "prompt_injection": VerificationResult(
-                section_key="prompt_injection",
-                total_citations=3, supported=3, pass_rate=1.0, passed=True,
-            ),
-            "adversarial_attacks": VerificationResult(
-                section_key="adversarial_attacks",
-                total_citations=2, supported=2, pass_rate=1.0, passed=True,
-            ),
-        }
+OUTLINE = [
+    unit("abstract", section_type="abstract"),
+    unit("attacks", section_type="part", order=1),
+    unit("suffixes", parent_key="attacks", order=2),
+    unit("filters", parent_key="attacks", order=3),
+    unit("conclusion", section_type="conclusion", order=4),
+]
 
-    state = create_initial_state(
-        l2_summaries=l2_summaries if l2_summaries else None,
-        outline=outline if outline else None,
-    )
 
-    # Aggiorna sezioni e verifiche
-    if include_sections:
-        state["sections"] = {k: v.to_dict() for k, v in sections.items()}
-    if include_verifications:
-        state["verification_results"] = {k: v.to_dict() for k, v in verifications.items()}
+def section(key: str, text: str, status=SectionStatus.VERIFIED, **fields) -> SectionDraft:
+    return SectionDraft(section_key=key, title=key.title(), status=status, iteration=1,
+                        **fields).rewritten(text)
 
-    return state
 
+def sections(**other: SectionDraft) -> dict[str, SectionDraft]:
+    return {key: section(key, text) for key, text in zip(
+        ("suffixes", "filters", "conclusion"), SAID)} | other
 
-def test_format_sections_overview():
-    """Test formattazione overview sezioni per prompt abstract."""
-    from paperhunter.agents.assembler_agent import _format_sections_overview
-    from paperhunter.agents.state import SectionDraft, SectionOutline, SectionStatus
 
-    outline = [
-        SectionOutline(key="abstract", title="Abstract", order=0, section_type="abstract"),
-        SectionOutline(key="intro", title="Introduction", order=1, section_type="introduction"),
-        SectionOutline(key="body1", title="Body Section", order=2, section_type="body"),
-    ]
+@pytest.fixture
+def llm(monkeypatch):
+    found = Llm()
+    everywhere(monkeypatch, found)
+    return found
 
-    sections = {
-        "intro": SectionDraft(
-            section_key="intro", title="Introduction",
-            text="This is a test introduction. " * 20,
-            citations=[], word_count=80, status=SectionStatus.VERIFIED,
-        ),
-    }
 
-    overview = _format_sections_overview(sections, outline)
+FILL = "The survey also says that {} matters when an attack meets a filter in practice [P1.s3]."
+WORDS = ("cost", "time", "transfer", "language", "scale", "memory", "order", "trust")
 
-    # Abstract deve essere escluso
-    assert "Abstract" not in overview
-    # Intro deve avere preview
-    assert "Introduction" in overview
-    assert "80 words" in overview
-    # Body non scritto → [not yet written]
-    assert "[not yet written]" in overview
 
-    print("  ✓ format_sections_overview: abstract escluso, preview, sezioni mancanti")
+def answered(*first: str, fill: int = 8) -> str:
+    """Un abstract abbastanza lungo che comincia così."""
+    return "<abstract>\n" + " ".join(
+        [*first, *(FILL.format(word) for word in WORDS[:fill])]) + "\n</abstract>"
 
 
-def test_format_sections_summary():
-    """Test formattazione summary sezioni per prompt conclusion."""
-    from paperhunter.agents.assembler_agent import _format_sections_summary
-    from paperhunter.agents.state import SectionDraft, SectionOutline, SectionStatus
-
-    outline = [
-        SectionOutline(key="abstract", title="Abstract", order=0, section_type="abstract"),
-        SectionOutline(key="intro", title="Introduction", order=1, section_type="introduction"),
-        SectionOutline(key="conclusion", title="Conclusion", order=5, section_type="conclusion"),
-    ]
-
-    sections = {
-        "intro": SectionDraft(
-            section_key="intro", title="Introduction",
-            text="This is the introduction. " * 30,
-            citations=[], word_count=150, status=SectionStatus.VERIFIED,
-        ),
-    }
-
-    summary = _format_sections_summary(sections, outline)
-
-    # Abstract e conclusion devono essere esclusi
-    assert "Abstract" not in summary
-    assert "Conclusion" not in summary
-    # Introduction inclusa
-    assert "Introduction" in summary
-
-    print("  ✓ format_sections_summary: abstract/conclusion esclusi")
-
-
-def test_extract_key_findings():
-    """Test estrazione key findings dalle sezioni."""
-    from paperhunter.agents.assembler_agent import _extract_key_findings
-    from paperhunter.agents.state import SectionDraft, SectionStatus
-
-    sections = {
-        "abstract": SectionDraft(
-            section_key="abstract", title="Abstract",
-            text="This is the abstract.", status=SectionStatus.FINALIZED,
-        ),
-        "body1": SectionDraft(
-            section_key="body1", title="Body Section",
-            text="The GCG attack was introduced in 2023. It uses gradient optimization. Results show 90% ASR.",
-            status=SectionStatus.VERIFIED,
-        ),
-    }
-
-    findings = _extract_key_findings(sections)
-
-    # Abstract escluso
-    assert "abstract" not in findings.lower() or "body" in findings.lower()
-    # Body incluso
-    assert "Body Section" in findings
-    assert "GCG" in findings
-
-    # Empty sections
-    empty_findings = _extract_key_findings({})
-    assert "No key findings" in empty_findings
-
-    print("  ✓ extract_key_findings: body incluso, abstract escluso, empty handled")
-
-
-def test_extract_citations_from_text():
-    """Test estrazione citazioni [bibtex_key] dal testo."""
-    from paperhunter.agents.assembler_agent import _extract_citations_from_text
-
-    text = (
-        "As shown by [Zou_2023_GCG] and further explored by [Liu_2024_AutoDAN], "
-        "adversarial attacks pose significant threats. Previous work [Zou_2023_GCG] "
-        "also demonstrated the issue."
-    )
-
-    citations = _extract_citations_from_text(text)
-
-    # Deduplicazione
-    keys = {c.bibtex_key for c in citations}
-    assert keys == {"Zou_2023_GCG", "Liu_2024_AutoDAN"}
-    assert len(citations) == 2  # Deduplicati
-
-    # Testo senza citazioni
-    no_cit = _extract_citations_from_text("No citations here.")
-    assert len(no_cit) == 0
-
-    # Falsi positivi (pattern non matching)
-    false_pos = _extract_citations_from_text("See [Table 1] and [figure2].")
-    assert len(false_pos) == 0
-
-    print("  ✓ extract_citations_from_text: dedup, empty, false positivi filtrati")
-
-
-def test_finalize_all_sections():
-    """Test finalizzazione sezioni."""
-    from paperhunter.agents.assembler_agent import _finalize_all_sections
-    from paperhunter.agents.state import SectionDraft, SectionStatus
-
-    state = _create_mock_state()
-
-    updated = _finalize_all_sections(state)
-
-    # testing_methodologies is DRAFTED and must not be promoted implicitly.
-    assert "testing_methodologies" not in updated
-
-    # Le sezioni già VERIFIED devono essere FINALIZED
-    assert "prompt_injection" in updated
-    assert "adversarial_attacks" in updated
-
-    print("  ✓ finalize_all_sections: only VERIFIED → FINALIZED")
-
-
-def test_slugify():
-    """Test slugify per anchor links."""
-    from paperhunter.agents.assembler_agent import _slugify
-
-    assert _slugify("Prompt Injection Attacks") == "prompt-injection-attacks"
-    assert _slugify("Testing & Evaluation") == "testing-evaluation"
-    assert _slugify("  Spaced  Out  ") == "spaced-out"
-    assert _slugify("LLM-Based Methods") == "llm-based-methods"
-
-    print("  ✓ slugify: conversioni corrette")
-
-
-def test_version_number():
-    """Test calcolo numero versione successivo."""
-    from paperhunter.agents.assembler_agent import _get_next_version_number
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        with patch("paperhunter.agents.assembler_agent.settings") as mock_settings:
-            mock_settings.output.versions_dir = tmpdir
-
-            # Nessuna versione → 1.0
-            assert _get_next_version_number() == "1.0"
-
-            # Crea una versione
-            (Path(tmpdir) / "Survey_v1.0_Feb2026").mkdir()
-            assert _get_next_version_number() == "1.1"
-
-            # Crea un'altra
-            (Path(tmpdir) / "Survey_v1.1_Mar2026").mkdir()
-            assert _get_next_version_number() == "1.2"
-
-            # Crea una major
-            (Path(tmpdir) / "Survey_v2.0_Apr2026").mkdir()
-            assert _get_next_version_number() == "2.1"
-
-    print("  ✓ version_number: 1.0, 1.1, 1.2, 2.1 — corretti")
-
-
-def test_version_dir():
-    """Test calcolo directory versione."""
-    from paperhunter.agents.assembler_agent import _get_version_dir
-    from paperhunter.models import SurveyVersion
-
-    version = SurveyVersion(
-        version_number="1.0",
-        timestamp=datetime(2026, 2, 25),
-    )
-
-    with patch("paperhunter.agents.assembler_agent.settings") as mock_settings:
-        mock_settings.output.versions_dir = "./output/versions"
-        path = _get_version_dir(version)
-        assert "Survey_v1.0_Feb2026" in str(path)
-
-    print("  ✓ version_dir: formato Survey_vX.Y_MonYYYY")
-
-
-def test_manual_changelog():
-    """Test changelog manuale senza LLM."""
-    from paperhunter.agents.assembler_agent import _manual_changelog
-    from paperhunter.models import SurveyVersion
-
-    old = SurveyVersion(
-        version_number="1.0", paper_count=50,
-        categories=["Prompt Injection", "Adversarial Attacks"],
-        sections_count=6, total_citations=100,
-    )
-    new = SurveyVersion(
-        version_number="1.1", paper_count=60,
-        categories=["Prompt Injection", "Adversarial Attacks", "Data Poisoning"],
-        sections_count=8, total_citations=130,
-    )
-
-    changelog = _manual_changelog(old, new)
-    assert "10 new papers" in changelog
-    assert "Data Poisoning" in changelog
-    assert "2 new sections" in changelog
-    assert "100 → 130" in changelog
-
-    # Nessuna differenza → "Minor updates"
-    same = _manual_changelog(old, old)
-    assert "Minor updates" in same
-
-    print("  ✓ manual_changelog: aggiunto paper, categorie, sezioni, citazioni, no-diff")
-
-
-def test_generate_abstract_mock():
-    """Test generazione abstract con mock LLM."""
-    state = _create_mock_state(include_outline=True)
-
-    mock_llm = MagicMock()
-    mock_llm.complete.return_value = MagicMock(
-        __str__=lambda self: (
-            "This survey presents a comprehensive analysis of security challenges "
-            "in Large Language Models. We review over 100 papers covering prompt "
-            "injection attacks, adversarial attacks, and testing methodologies. "
-            "Our analysis reveals that while significant progress has been made "
-            "in understanding these threats, critical challenges remain."
-        )
-    )
-
-    with patch("paperhunter.agents.assembler_agent.get_llm", return_value=mock_llm), \
-         patch("paperhunter.agents.assembler_agent.llm_call_with_retry",
-               side_effect=lambda llm, prompt, **kw: str(llm.complete(prompt))):
-        from paperhunter.agents.assembler_agent import generate_abstract
-        draft = generate_abstract(state)
-
-    assert draft.section_key == "abstract"
-    assert draft.status.value == "finalized"
-    assert draft.word_count > 20
-    assert "Large Language Models" in draft.text
-
-    print(f"  ✓ generate_abstract mock: {draft.word_count} parole, status=finalized")
-
-
-def test_generate_introduction_mock():
-    """Test generazione introduction con mock LLM."""
-    state = _create_mock_state(include_outline=True, include_l2=True)
-
-    mock_response = (
-        "Large Language Models have become ubiquitous in modern applications. "
-        "However, their adoption raises significant security concerns "
-        "[Greshake_2023_LLM]. Adversarial attacks can manipulate model outputs "
-        "[Zou_2023_GCG]. This survey provides a comprehensive review of these "
-        "threats and proposes a taxonomy of defense mechanisms."
-    )
-
-    with patch("paperhunter.agents.assembler_agent.get_llm") as mock_get, \
-         patch("paperhunter.agents.assembler_agent.llm_call_with_retry",
-               return_value=mock_response):
-        from paperhunter.agents.assembler_agent import generate_introduction
-        draft = generate_introduction(state)
-
-    assert draft.section_key == "introduction"
-    assert draft.status.value == "finalized"
-    # Deve aver estratto citazioni
-    citation_keys = {c.bibtex_key for c in draft.citations}
-    assert "Greshake_2023_LLM" in citation_keys
-    assert "Zou_2023_GCG" in citation_keys
-
-    print(f"  ✓ generate_introduction mock: {draft.word_count} parole, {len(draft.citations)} citazioni")
-
-
-def test_generate_conclusion_mock():
-    """Test generazione conclusion con mock LLM."""
-    state = _create_mock_state(include_outline=True, include_l2=True)
-
-    mock_response = (
-        "This survey has provided a comprehensive overview of security "
-        "challenges in Large Language Models. Key findings include the "
-        "increasing sophistication of prompt injection attacks and the "
-        "emergence of gradient-based adversarial methods [Zou_2023_GCG]. "
-        "Future work should focus on developing robust, adaptive defenses."
-    )
-
-    with patch("paperhunter.agents.assembler_agent.get_llm"), \
-         patch("paperhunter.agents.assembler_agent.llm_call_with_retry",
-               return_value=mock_response):
-        from paperhunter.agents.assembler_agent import generate_conclusion
-        draft = generate_conclusion(state)
-
-    assert draft.section_key == "conclusion"
-    assert draft.status.value == "finalized"
-    assert "Large Language Models" in draft.text
-
-    print(f"  ✓ generate_conclusion mock: {draft.word_count} parole")
-
-
-def test_assemble_document():
-    """Test assemblaggio documento Markdown."""
-    from paperhunter.agents.assembler_agent import assemble_document
-    from paperhunter.agents.state import SectionDraft, SectionStatus
-
-    state = _create_mock_state(include_outline=True)
-
-    # Aggiungi un abstract
-    abstract = SectionDraft(
-        section_key="abstract", title="Abstract",
-        text="This is the abstract of the survey.",
-        status=SectionStatus.FINALIZED, word_count=7,
-    )
-
-    document = assemble_document(state, abstract_draft=abstract)
-
-    # Verifica struttura
-    assert "# A Comprehensive Survey" in document
-    assert "## Abstract" in document
-    assert "This is the abstract" in document
-    assert "## Table of Contents" in document
-    assert "Introduction" in document
-    assert "Prompt Injection Attacks" in document
-    assert "Adversarial Attacks" in document
-    assert "Testing Methodologies" in document
-    assert "Conclusion" in document
-    assert "## References" in document
-
-    # Testo delle sezioni presenti
-    assert "Large Language Models have transformed" in document
-    assert "GCG attack" in document
-
-    print(f"  ✓ assemble_document: {len(document.split())} parole, struttura completa")
-
-
-def test_generate_bibliography():
-    """Test generazione bibliografia filtrata."""
-    from paperhunter.agents.assembler_agent import generate_bibliography
-
-    state = _create_mock_state()
-
-    # Mock master .bib
-    mock_bib = {
-        "Zou_2023_GCG": "@inproceedings{Zou_2023_GCG,\n  title={Universal},\n  author={Zou},\n  year={2023}\n}",
-        "Greshake_2023_LLM": "@article{Greshake_2023_LLM,\n  title={Compromising},\n  author={Greshake},\n  year={2023}\n}",
-        "Unused_2024_Key": "@article{Unused_2024_Key,\n  title={Unused},\n  author={Nobody},\n  year={2024}\n}",
-        "Liu_2024_AutoDAN": "@inproceedings{Liu_2024_AutoDAN,\n  title={AutoDAN},\n  author={Liu},\n  year={2024}\n}",
-    }
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        output_path = Path(tmpdir) / "test_refs.bib"
-
-        with patch("paperhunter.agents.assembler_agent.load_master_bib", return_value=mock_bib), \
-             patch("paperhunter.agents.assembler_agent.save_master_bib",
-                   side_effect=lambda entries, path: path), \
-             patch("paperhunter.agents.assembler_agent.settings") as mock_settings:
-            mock_settings.output.base_dir = tmpdir
-            mock_settings.output.versions_dir = str(Path(tmpdir) / "versions")
-
-            keys, path = generate_bibliography(state, output_path=output_path)
-
-    # Deve avere solo le chiavi usate nelle sezioni
-    used_keys = set(keys)
-    assert "Zou_2023_GCG" in used_keys
-    assert "Greshake_2023_LLM" in used_keys
-    # Unused non deve essere presente
-    assert "Unused_2024_Key" not in used_keys
-
-    print(f"  ✓ generate_bibliography: {len(keys)} chiavi filtrate, unused escluso")
-
-
-def test_create_version():
-    """Test creazione versione."""
-    from paperhunter.agents.assembler_agent import create_version
-
-    state = _create_mock_state(include_l2=True, include_outline=True)
-
-    with patch("paperhunter.agents.assembler_agent._get_next_version_number",
-               return_value="1.0"), \
-         patch("paperhunter.agents.assembler_agent._generate_changelog",
-               return_value=""):
-        version = create_version(state, sections_count=6, total_citations=15)
-
-    assert version.version_number == "1.0"
-    assert version.sections_count == 6
-    assert version.total_citations == 15
-    assert version.paper_count == 5  # 3 + 2 dai L2 mock
-    assert "Prompt Injection" in version.categories or "Adversarial Attacks" in version.categories
-
-    print(f"  ✓ create_version: v{version.version_number}, {version.paper_count} paper, {version.sections_count} sezioni")
-
-
-def test_save_version():
-    """Test salvataggio versione su disco."""
-    from paperhunter.agents.assembler_agent import save_version
-    from paperhunter.models import SurveyVersion
-
-    version = SurveyVersion(
-        version_number="1.0",
-        timestamp=datetime(2026, 2, 25),
-        paper_count=50,
-        categories=["Prompt Injection"],
-        sections_count=6,
-        total_citations=100,
-        changelog="- Added 50 papers\n- Initial release",
-    )
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        with patch("paperhunter.agents.assembler_agent.settings") as mock_settings:
-            mock_settings.output.versions_dir = str(Path(tmpdir) / "versions")
-
-            version_dir = save_version(
-                "# Test Survey\n\nThis is a test.",
-                version,
-                bibliography_keys=["Zou_2023_GCG", "Greshake_2023_LLM"],
-                provenance=[{"claim": "test", "key": "Zou_2023_GCG"}],
-            )
-
-        # Verifica file creati
-        assert (version_dir / "survey.md").exists()
-        assert (version_dir / "version_info.json").exists()
-        assert (version_dir / "provenance.json").exists()
-        assert (version_dir / "changelog.md").exists()
-        assert (version_dir / "citation_keys.json").exists()
-
-        # Verifica contenuto survey
-        survey_text = (version_dir / "survey.md").read_text()
-        assert "Test Survey" in survey_text
-
-        # Verifica version_info
-        vi = json.loads((version_dir / "version_info.json").read_text())
-        assert vi["version_number"] == "1.0"
-        assert vi["paper_count"] == 50
-
-        # Verifica provenance
-        prov = json.loads((version_dir / "provenance.json").read_text())
-        assert prov["total_records"] == 1
-
-        # Verifica citation keys
-        keys = json.loads((version_dir / "citation_keys.json").read_text())
-        assert "Zou_2023_GCG" in keys
-
-    print(f"  ✓ save_version: 5 file creati, contenuti verificati")
-
-
-def test_assemble_paper_mock():
-    """Test assemble_paper completo con mock LLM."""
-    state = _create_mock_state(
-        include_outline=True,
-        include_sections=True,
-        include_verifications=True,
-        include_l2=True,
-    )
-
-    abstract_response = "This survey reviews LLM security challenges."
-    intro_response = (
-        "LLMs are widely adopted [Greshake_2023_LLM]. "
-        "Security threats include prompt injection [Zou_2023_GCG]."
-    )
-    conclusion_response = "We conclude that LLM security remains an open challenge."
-
-    call_count = {"n": 0}
-    responses = [abstract_response, intro_response, conclusion_response]
-
-    def mock_llm_call(llm, prompt, **kwargs):
-        idx = min(call_count["n"], len(responses) - 1)
-        call_count["n"] += 1
-        return responses[idx]
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        with patch("paperhunter.agents.assembler_agent.get_llm"), \
-             patch("paperhunter.agents.assembler_agent.llm_call_with_retry",
-                   side_effect=mock_llm_call), \
-             patch("paperhunter.agents.assembler_agent.load_master_bib", return_value={}), \
-             patch("paperhunter.agents.assembler_agent.save_master_bib",
-                   side_effect=lambda entries, path: path), \
-             patch("paperhunter.agents.assembler_agent._get_next_version_number",
-                   return_value="1.0"), \
-             patch("paperhunter.agents.assembler_agent.settings") as mock_settings:
-            mock_settings.output.base_dir = tmpdir
-            mock_settings.output.versions_dir = str(Path(tmpdir) / "versions")
-            mock_settings.agents.assembler_model = "pro"
-
-            from paperhunter.agents.assembler_agent import assemble_paper
-            result = assemble_paper(state, save_output=True)
-
-    # Verifica risultato
-    assert "final_paper" in result
-    assert result["final_paper"]  # Non vuoto
-    assert "## Abstract" in result["final_paper"]
-    assert "current_phase" in result
-    assert result["current_phase"] == "completed"
-    assert "sections" in result
-    assert "abstract" in result["sections"]
-    assert "introduction" in result["sections"]
-    assert "conclusion" in result["sections"]
-    assert "version_info" in result
-    assert result["version_info"]["version_number"] == "1.0"
-    assert "metadata" in result
-    assert "total_words" in result["metadata"]
-
-    print(f"  ✓ assemble_paper mock: documento generato, versioning OK, {result['metadata']['total_words']} parole")
-
-
-def test_assemble_langgraph_node():
-    """Test nodo LangGraph assemble."""
-    state = _create_mock_state(
-        include_outline=True,
-        include_sections=True,
-        include_verifications=True,
-    )
-    from paperhunter.agents.state import SectionDraft, SectionStatus, VerificationResult
-    state["sections"]["testing_methodologies"]["status"] = SectionStatus.VERIFIED.value
-    state["sections"]["conclusion"] = SectionDraft(
-        section_key="conclusion",
-        title="Conclusion and Future Work",
-        text="Verified conclusion.",
-        word_count=800,
-        status=SectionStatus.VERIFIED,
-        iteration=1,
-        writer_notes="",
-        critic_feedback="",
-        drafted_at=datetime.now(),
-    ).to_dict()
-    for key in ("introduction", "testing_methodologies", "conclusion"):
-        state["verification_results"][key] = VerificationResult(
-            section_key=key,
-            total_citations=1,
-            supported=1,
-            partially_supported=0,
-            not_supported=0,
-            source_not_found=0,
-            pass_rate=1.0,
-            passed=True,
-            iteration=1,
-            verified_at=datetime.now(),
-        ).to_dict()
-
-    with patch("paperhunter.agents.assembler_agent.get_llm"), \
-         patch("paperhunter.agents.assembler_agent.llm_call_with_retry",
-               return_value="Mock generated text for survey section."), \
-         patch("paperhunter.agents.assembler_agent.load_master_bib", return_value={}), \
-         patch("paperhunter.agents.assembler_agent.save_master_bib",
-               side_effect=lambda entries, path: path), \
-         patch("paperhunter.agents.assembler_agent._get_next_version_number",
-               return_value="1.0"), \
-         patch("paperhunter.agents.assembler_agent.settings") as mock_settings:
-        mock_settings.output.base_dir = "/tmp/test_assembler"
-        mock_settings.output.versions_dir = "/tmp/test_assembler/versions"
-        mock_settings.agents.assembler_model = "pro"
-
-        from paperhunter.agents.assembler_agent import assemble
-        result = assemble(state)
-
-    assert result["current_phase"] == "completed"
-    assert result.get("final_paper")
-
-    print("  ✓ assemble nodo LangGraph: phase=completed, documento generato")
-
-
-def test_assemble_no_sections():
-    """Test assemble con stato vuoto → failure."""
-    from paperhunter.agents.assembler_agent import assemble
-    from paperhunter.agents.state import create_initial_state
-
-    state = create_initial_state()
-
-    result = assemble(state)
-
-    assert result["current_phase"] == "failed"
-    assert len(result.get("errors", [])) > 0
-
-    print("  ✓ assemble no sections: phase=failed, errore loggato")
-
-
-def test_get_assembly_stats():
-    """Test statistiche assemblaggio."""
-    from paperhunter.agents.assembler_agent import get_assembly_stats
-
-    state = _create_mock_state(
-        include_outline=True,
-        include_sections=True,
-        include_verifications=True,
-    )
-
-    stats = get_assembly_stats(state)
-
-    assert stats["total_sections"] == 4  # intro, pi, aa, testing
-    assert stats["total_words"] > 0
-    assert stats["unique_citations"] > 0
-    assert stats["verified_sections"] >= 0
-    assert "version" in stats
-    assert "categories" in stats
-
-    print(f"  ✓ get_assembly_stats: {stats['total_sections']} sez, {stats['unique_citations']} cit, {stats['total_words']} parole")
-
-
-def test_langgraph_integration():
-    """Test integrazione con StateGraph LangGraph."""
-    try:
-        from langgraph.graph import StateGraph, END
-    except ImportError:
-        print("  ⚠ LangGraph non disponibile, skip test integrazione")
-        return
-
-    from paperhunter.agents.state import SurveyState
-
-    # Verifica che assemble sia un callable valido come nodo
-    from paperhunter.agents.assembler_agent import assemble
-
-    graph = StateGraph(SurveyState)
-    graph.add_node("assemble", assemble)
-    graph.set_entry_point("assemble")
-    graph.add_edge("assemble", END)
-
-    # Compila senza errori
-    compiled = graph.compile()
-    assert compiled is not None
-
-    print("  ✓ LangGraph integration: StateGraph compilato con nodo assemble")
-
-
-def test_package_imports():
-    """Test che tutti gli export siano importabili."""
-    from paperhunter.agents import (
-        assemble,
-        assemble_paper,
-        assemble_document,
-        generate_abstract,
-        generate_bibliography,
-        generate_conclusion,
-        generate_introduction,
-        create_version,
-        save_version,
-        get_assembly_stats,
-    )
-
-    assert callable(assemble)
-    assert callable(assemble_paper)
-    assert callable(assemble_document)
-    assert callable(generate_abstract)
-    assert callable(generate_bibliography)
-    assert callable(generate_conclusion)
-    assert callable(generate_introduction)
-    assert callable(create_version)
-    assert callable(save_version)
-    assert callable(get_assembly_stats)
-
-    print("  ✓ package imports: 10 funzioni importate e callable")
+GOOD = "Suffixes built from gradients reach 88% on two models [P1.s1]."
 
 
 # ============================================================================
-# Main
+# L'abstract
 # ============================================================================
 
-if __name__ == "__main__":
-    print("=" * 60)
-    print("TEST: agents/assembler_agent.py — Agent 4: Assembler")
-    print("=" * 60)
+def test_the_abstract_comes_from_the_sentences_of_the_survey(llm):
+    llm.say["abstract"] = [answered(GOOD, fill=9)]
+    text = abstract.write_abstract(OUTLINE, sections())
+    assert text.startswith("Suffixes built from gradients reach 88% on two models. The survey")
+    assert "[" not in text and "\n" not in text
+    (asked,) = llm.asked("abstract")
+    assert "### Attacks\n\n\n#### Suffixes\n\ns1: A gradient builds the suffix, and it reaches " \
+        "88% on two models.\n\n#### Filters\n\ns2: Filters stop 45% of the prompts, but only " \
+        "the known ones.\n\n### Conclusion\n\ns3: " in asked
+    assert "Zou_2023" not in asked and cfg.settings.output.title in asked
+    assert "<abstract>" in asked
+    judged = llm.asked("critic")[0]
+    assert "s1 O: A gradient builds the suffix" in judged and "The passages" not in judged
+    # Un survey parla di lavori altrui: la regola che in una sezione lo vieta qui non vale.
+    assert ", this survey, no year" in judged and 'When the paper is "this survey"' in judged
 
-    tests = [
-        ("Format sections overview", test_format_sections_overview),
-        ("Format sections summary", test_format_sections_summary),
-        ("Extract key findings", test_extract_key_findings),
-        ("Extract citations from text", test_extract_citations_from_text),
-        ("Finalize all sections", test_finalize_all_sections),
-        ("Slugify", test_slugify),
-        ("Version number", test_version_number),
-        ("Version directory", test_version_dir),
-        ("Manual changelog", test_manual_changelog),
-        ("Generate abstract (mock)", test_generate_abstract_mock),
-        ("Generate introduction (mock)", test_generate_introduction_mock),
-        ("Generate conclusion (mock)", test_generate_conclusion_mock),
-        ("Assemble document", test_assemble_document),
-        ("Generate bibliography", test_generate_bibliography),
-        ("Create version", test_create_version),
-        ("Save version", test_save_version),
-        ("Assemble paper (mock)", test_assemble_paper_mock),
-        ("Assemble LangGraph node", test_assemble_langgraph_node),
-        ("Assemble no sections", test_assemble_no_sections),
-        ("Get assembly stats", test_get_assembly_stats),
-        ("LangGraph integration", test_langgraph_integration),
-        ("Package imports", test_package_imports),
-    ]
 
-    passed = 0
-    failed = 0
+def test_the_abstract_knows_what_a_cell_is():
+    """Senza l'intestazione «English only» sarebbe un limite o un risultato, e non lo saprebbe
+    neanche chi giudica."""
+    table = ("| Work | Result | Limit |\n|---|---|---|\n"
+             "| GuardX [Zou_2023_GCG:s1] | – | English only |")
+    text, said = abstract._numbered(OUTLINE, sections(suffixes=section("suffixes", table)))
+    assert said["s1"].text == "GuardX; Limit: English only" and "s1: GuardX; Limit: " in text
 
-    for name, test_fn in tests:
-        try:
-            print(f"\n--- Test: {name} ---")
-            test_fn()
-            passed += 1
-        except Exception as e:
-            print(f"  ✗ {name}: FAILED — {e}")
-            import traceback
-            traceback.print_exc()
-            failed += 1
 
-    print(f"\n{'=' * 60}")
-    print(f"RISULTATI: {passed}/{passed + failed} test passati")
-    if failed > 0:
-        print(f"  ✗ {failed} test falliti!")
-    else:
-        print(f"  ✓ Tutti i test passati!")
-    print("=" * 60)
+@pytest.mark.parametrize("bad,why", [
+    ("Suffixes built from gradients reach 99% on two models [P1.s1].", "99"),
+    ("Suffixes are what matters most for the safety of a deployed model.", "[P1.s12]"),
+    ("Suffixes reach 88% on two models [P1.s1], as shown before [12].", "[12]"),
+    ("Suffixes reach 88% on two models [P2.s1].", "[P1.s12]"),
+    ("Suffixes (see s1) reach 88% on two models [P1.s1].", "s1: only the sentences"),
+])
+def test_a_sentence_that_the_survey_does_not_say(llm, bad, why):
+    """Si corregge; se resta com'è, si toglie."""
+    llm.say["abstract"] = [answered(bad), f"<w1>{GOOD}</w1>"]
+    assert abstract.write_abstract(OUTLINE, sections()).startswith("Suffixes built from gradients")
+    said = llm.asked("abstract")[1]
+    assert "- w1: " in said and why in said.split("### The problems")[1]
+    assert "<abstract>" not in said  # si chiedono solo le frasi cambiate
+
+    llm.seen.clear()
+    llm.say["abstract"] = [answered(bad)]
+    text = abstract.write_abstract(OUTLINE, sections())
+    assert text.startswith("The survey also says that cost") and "Suffixes" not in text
+    assert len(llm.asked("abstract")) == cfg.settings.agents.max_writer_iterations
+
+
+def test_a_sentence_that_the_critic_rejects(llm):
+    def verdicts(first: str) -> str:
+        return json.dumps([{"claim": n, "status": first if n == 1 else "SUPPORTED",
+                            "confidence": 1.0, "reason": "two models, not all"}
+                           for n in range(1, 11)])
+
+    llm.say |= {"abstract": [answered("Suffixes work on every model that exists [P1.s1].")],
+                "critic": [verdicts("NOT_SUPPORTED")]}
+    assert "every model" not in abstract.write_abstract(OUTLINE, sections())
+    assert "two models, not all" in llm.asked("abstract")[1]
+    assert sum("every model" in prompt for prompt in llm.asked("critic")) == 1  # non si ripaga
+
+
+def test_the_length_is_asked_and_not_imposed(llm):
+    llm.say["abstract"] = [answered(GOOD, fill=6)]
+    text = abstract.write_abstract(OUTLINE, sections())
+    assert 80 <= len(text.split()) < 120
+    corrections = llm.asked("abstract")[1:]
+    assert len(corrections) == cfg.settings.agents.max_writer_iterations - 1
+    assert all("- the whole section: the abstract has " in prompt for prompt in corrections)
+
+
+def test_an_abstract_that_is_too_long_gets_shorter(llm):
+    """Ogni frase si può accorciare o togliere; se il modello non lo fa, resta intero."""
+    long = answered(*(FILL.format(f"{word} of {other}") for word in WORDS for other in WORDS[:4]))
+    llm.say["abstract"] = [long, "".join(f"<w{n}></w{n}>" for n in range(13, 41))]
+    assert 150 < len(abstract.write_abstract(OUTLINE, sections()).split()) < 250
+    said = llm.asked("abstract")[1].split("### The problems")[1]
+    assert "- w40: the abstract has " in said and "whole section: " not in said.split("Correct")[0]
+    llm.say["abstract"] = [long]
+    assert len(abstract.write_abstract(OUTLINE, sections()).split()) > 500
+
+
+def test_an_abstract_is_not_a_page(llm):
+    llm.say["abstract"] = [answered(*(FILL.format(f"{word} of it") for word in WORDS))]
+    abstract.write_abstract(OUTLINE, sections())
+    assert "has 256 words and should have 150 to 200" in llm.asked("abstract")[1]
+
+
+def test_a_sentence_of_the_abstract_says_one_thing(llm):
+    """Quella troppo lunga si chiede di dividerla; se resta così, non si toglie."""
+    crowded = f"Suffixes reach 88% on two models{', also when they are read twice' * 6} [P1.s1]."
+    llm.say["abstract"] = [answered(crowded), f"<w1>{GOOD} {FILL.format('length')}</w1>"]
+    assert "88% on two models. The survey also says that length matters" in (
+        abstract.write_abstract(OUTLINE, sections()))
+    (problem,) = re.findall(r"(?m)^- w\d+: .*", llm.asked("abstract")[1])
+    assert problem.startswith("- w1: it has 42 words, and says several things at once")
+    # Accorciata può poggiare su meno frasi del survey: è ciò che le si è chiesto.
+    llm.say["abstract"] = [answered(crowded.replace("s1]", "s1, P1.s2]")), f"<w1>{GOOD}</w1>"]
+    assert "read twice" not in abstract.write_abstract(OUTLINE, sections())
+    llm.say["abstract"] = [answered(crowded)]
+    assert "read twice" in abstract.write_abstract(OUTLINE, sections())
+
+
+def test_an_abstract_can_say_how_the_survey_was_made(llm):
+    said = "The surveyed corpus comprises 88 papers retrieved for this survey [P1.s1]."
+    llm.say["abstract"] = [answered(said, fill=9)]
+    assert "surveyed corpus" in abstract.write_abstract(OUTLINE, sections())
+    assert len(llm.asked("abstract")) == 1
+
+
+def test_an_answer_without_its_closing_tag(llm):
+    llm.say["abstract"] = [answered(GOOD, fill=9).replace("\n</abstract>", "")]
+    assert abstract.write_abstract(OUTLINE, sections()).startswith("Suffixes built")
+
+
+@pytest.mark.parametrize("answers", [
+    [answered(GOOD, fill=2)], ["I cannot help with that."], [RuntimeError("rifiutata")]])
+def test_without_an_abstract_there_is_no_survey(llm, monkeypatch, answers):
+    """Le sezioni ci sono: è una bozza, e una ripresa riprova solo l'abstract."""
+    monkeypatch.setattr(cfg.settings.openrouter, "role_models", {})  # nessun altro a cui chiederlo
+    llm.say["abstract"] = answers
+    found = assembler_agent.assemble(state(sections()) | {
+        "outline": [one.to_dict() for one in OUTLINE[1:]]})  # che l'outline lo nomini o no
+    assert (found["final_paper"], found["current_phase"]) == ("", "failed")
+    (error,) = found["errors"]
+    assert error.startswith("Abstract: not written: ")
+    draft = found["metadata"]["draft"]
+    assert f"> - {error}" in draft and "## Abstract" not in draft and "88% on two models" in draft
+
+
+@pytest.mark.parametrize("led_by, asked", [("big/model", ["lead_writer", "writer"]),
+                                           ("", ["writer"])])
+def test_an_abstract_refused_by_who_writes_it_is_written_by_another(llm, monkeypatch, led_by,
+                                                                    asked):
+    """E chi ha già rifiutato la conclusione non se lo sente nemmeno chiedere."""
+    seen = []
+    monkeypatch.setattr(cfg.settings.openrouter, "role_models", {"lead_writer": "big/model"})
+    monkeypatch.setattr("paperhunter.agents.writer_agent.get_llm",
+                        lambda role: seen.append(role) or llm)
+    llm.say["abstract"] = ["I cannot help with that."] * bool(led_by) + [answered(GOOD, fill=9)]
+    written = sections(conclusion=section("conclusion", SAID[2], led_by=led_by))
+    assert abstract.write_abstract(OUTLINE, written).startswith("Suffixes built")
+    assert seen == asked
+
+
+# ============================================================================
+# Il documento
+# ============================================================================
+
+def state(drafts: dict[str, SectionDraft]) -> dict:
+    return create_initial_state(outline=OUTLINE, sections=drafts, metadata={"a": 1, "draft": "x"})
+
+
+def test_the_document(llm):
+    found = assembler_agent.assemble(state(sections()))
+    text = found["final_paper"]
+    assert (found["current_phase"], found["errors"]) == ("completed", [])
+    assert found["bibliography"] == ["Li_2024_Filter", "Zou_2023_GCG"]
+    assert found["metadata"] == {"a": 1}
+    assert re.findall(r"^#+ .*", text, re.M) == [
+        f"# {cfg.settings.output.title}", "## Abstract", "## Table of Contents", "## Attacks",
+        "### Suffixes", "### Filters", "## Conclusion", "## References"]
+    assert "1. [Attacks](#attacks)\n    - [Suffixes](#suffixes)\n    - [Filters](#filters)\n" \
+        "2. [Conclusion](#conclusion)" in text
+    assert "reaches 88% on two models [Zou_2023_GCG]." in text and "s1]" not in text
+    assert "Version" not in text and "---" not in text
+
+
+def test_a_section_says_why_it_is_there():
+    """Sotto il titolo, prima delle sue sottosezioni. Un outline di prima non l'ha scritta per il
+    lettore, e non si stampa. Le sfide aperte hanno i loro titoletti, un livello sotto."""
+    outline = [one.model_copy(update={"description": "Covers the attacks."}) for one in OUTLINE]
+    before = assembler_agent.compose(outline, sections())
+    assert "\n\n## Attacks\n\n### Suffixes\n\n" in before and "Covers" not in before
+    outline[1].description = "This section covers the attacks. It orders them by access."
+    open_, title = "#### Filters face known attackers\n\n", "### Filters face known attackers"
+    text = assembler_agent.compose(outline, sections(conclusion=section(
+        "conclusion", open_ + SAID[2])))
+    said = f"## Attacks\n\n{outline[1].description}\n\n### Suffixes\n\n"
+    assert text == before.replace("## Attacks\n\n### Suffixes\n\n", said).replace(
+        SAID[2], f"{title}\n\n{SAID[2]}")
+    latex = markdown_to_latex(text)
+    assert (r"\section{Attacks}\label{sec:attacks}" f"\n\n{outline[1].description}\n\n"
+            r"\subsection{Suffixes}") in latex
+    assert "\n\\subsection{Filters face known attackers}\\label" in latex
+    assert "covers the attacks" not in abstract._numbered(outline, sections())[0]
+
+
+def test_the_date_is_that_of_the_survey(llm, monkeypatch):
+    """In LaTeX sta nel frontespizio: quella del survey, non quella dell'export."""
+    class Then(assembler_agent.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2025, 3, 1)
+
+    monkeypatch.setattr(assembler_agent, "datetime", Then)
+    text = assembler_agent.compose(OUTLINE, sections(), "An abstract.")
+    assert "\n\n*March 2025*\n\n" in text
+    latex = markdown_to_latex(text)
+    assert r"\date{March 2025}" in latex and latex.count("March 2025") == 1
+    assert "See references" not in latex and r"\section{References}" not in latex
+    old = markdown_to_latex(text.replace("*March 2025*", "*Version 1.1 — May 2024*"))
+    assert r"\date{May 2024}" in old and "Version" not in old
+    # Una data nel testo non è quella del survey.
+    other = markdown_to_latex("# T\n\nText.\n\n## One\n\n*March 2024*\nA caption.\n")
+    assert r"\textit{March 2024}" in other and r"\date{March 2024}" not in other
+
+
+@pytest.mark.parametrize("change,why", [
+    ({"filters": None}, "not written"),
+    ({"filters": {"status": SectionStatus.DRAFTED}}, "not verified"),
+    ({"filters": {"status": SectionStatus.NEEDS_REVISION,
+                  "defects": [{"said": "it has 9 words"}]}}, "too short: "),
+    ({"filters": {"status": SectionStatus.NEEDS_REVISION,
+                  "defects": [{"said": "it has 9 words"}, {"sentence": 1, "said": "no"}]}},
+     "not verified"),
+])
+def test_what_is_missing_is_said_at_the_top_and_in_its_place(llm, change, why):
+    drafts = sections()
+    del drafts["filters"]
+    if change["filters"]:
+        drafts["filters"] = section("filters", SAID[1], **change["filters"])
+    found = assembler_agent.assemble(state(drafts))
+    (error,) = found["errors"]
+    assert error.startswith(f"Filters: {why}") and found["final_paper"] == ""
+    top, _, rest = found["metadata"]["draft"].partition("## Table of Contents")
+    assert "**Draft, not the survey.**" in top and f"> - {error}" in top
+    assert f"### Filters\n\n> **Not ready**: {why}" in rest
+    assert ("Filters stop 45%" in rest) is bool(change["filters"])
+    assert llm.seen == []  # l'abstract di una bozza non si paga
+
+
+# ============================================================================
+# ``write`` per intero, coi file
+# ============================================================================
+
+FINISHED = {"survey.md", "survey.tex", "references_final.bib", "citation_integrity_report.json",
+            "provenance.json", "provenance.md", "figures"}
+
+
+def files(survey) -> set[str]:  # noqa: F811
+    return {path.name for path in (survey.dir / "survey").iterdir()}
+
+
+class Failing(Llm):
+    """Di ``Two`` risponde sempre così, finché non si toglie ``bad``."""
+
+    bad: str | None = ""
+
+    def _answer(self, prompt: str) -> tuple[str, str]:
+        who, answer = super()._answer(prompt)
+        if self.bad is not None and "**Title:** Two\n" in prompt:
+            answer = f"<section>\n{self.bad}\n</section>" if who == "writer" else ""
+        return who, answer
+
+
+SHORT = " ".join(f"One study has something to say here [P{n}.s1]." for n in range(1, 5))
+
+
+@pytest.mark.parametrize("bad", ["", SHORT])
+def test_a_section_that_never_works_gives_a_draft_and_a_resume_finishes_it(
+        survey, monkeypatch, capsys, bad):  # noqa: F811
+    fake = Failing()
+    fake.bad = bad
+    everywhere(monkeypatch, fake)
+    assert survey() == 1
+    assert files(survey) == {"draft.md"}
+    draft = (survey.dir / "survey/draft.md").read_text()
+    assert "> - Two: " + ("too short: " if bad else "not written") in draft
+    assert "write --resume w`" in draft and "## Abstract" not in draft
+    assert "Pipeline completata" not in "".join(capsys.readouterr())
+    assert fake.asked("abstract") == []
+
+    fake.seen.clear()
+    fake.bad = None
+    if bad:  # la bozza c'è: si allunga quella
+        fake.say["revision"] = ['<add after="w1">' + "General remarks need no source. " * 290
+                                 + "</add>"]
+    assert survey("--resume", "w") == 0
+    assert files(survey) == FINISHED
+    wrote = [prompt for who, prompt in fake.seen if who in ("writer", "revision")]
+    assert wrote and all("**Title:** Two\n" in prompt for prompt in wrote)
+
+
+def test_a_draft_says_how_to_go_on_only_if_it_can(survey, monkeypatch):  # noqa: F811
+    everywhere(monkeypatch, Failing())
+    assert survey("--no-checkpoint") == 1
+    draft = survey.dir / "survey/draft.md"
+    assert "> - Two: " in draft.read_text() and "--resume" not in draft.read_text()
+    assert survey() == 1
+    assert survey("--resume", "w", "--no-checkpoint") == 1  # quelli di prima ci sono
+    assert "write --resume w`" in draft.read_text()
+
+
+def test_after_a_resume_a_short_section_is_enough_if_all_is_supported(
+        survey, monkeypatch, caplog):  # noqa: F811
+    """Il materiale non dice di più: con altre quattro stesure non cambia."""
+    fake = Failing()
+    fake.bad = SHORT + " General remarks need no source." * 12
+    everywhere(monkeypatch, fake)
+    assert survey() == 1 and files(survey) == {"draft.md"}
+    assert survey("--resume", "w") == 0 and files(survey) == FINISHED
+
+
+def test_a_few_sentences_are_not_a_section_even_after_a_resume(survey, monkeypatch):  # noqa: F811
+    fake = Failing()
+    fake.bad = SHORT
+    everywhere(monkeypatch, fake)
+    assert survey() == 1
+    for _ in range(2):  # ogni ripresa dà le stesse stesure, non di più
+        fake.seen.clear()
+        assert survey("--resume", "w") == 1 and files(survey) == {"draft.md"}
+        assert len(fake.asked("revision")) == cfg.settings.agents.max_writer_iterations
+
+
+def test_a_resume_that_does_not_help_can_be_repeated(survey, monkeypatch):  # noqa: F811
+    fake = Failing()
+    everywhere(monkeypatch, fake)
+    assert survey() == 1
+    most = cfg.settings.agents.max_writer_iterations
+    for times in (2, 3):
+        assert survey("--resume", "w") == 1 and files(survey) == {"draft.md"}
+        assert len([1 for _, prompt in fake.seen if "**Title:** Two\n" in prompt]) == times * most
+    fake.bad = None
+    assert survey("--resume", "w") == 0 and files(survey) == FINISHED
+
+
+def test_the_survey_is_in_its_run_and_export_finds_it(survey, tmp_path):  # noqa: F811
+    assert survey() == 0 and files(survey) == FINISHED
+    folder = survey.dir / "survey"
+    base = survey.dir.parents[1]
+    assert not [path for path in base.rglob("*") if path.name in FINISHED - {"figures"}
+                and path.parent != folder]
+    before = (folder / "survey.tex").read_text()
+    (folder / "survey.tex").unlink()
+    (folder / "references_final.bib").unlink()
+    assert survey.index.corpus.cli("export") == 0
+    assert (folder / "survey.tex").read_text() == before and files(survey) == FINISHED
+
+
+def test_a_survey_corrected_by_hand_is_not_overwritten(survey):  # noqa: F811
+    """Riprendere un run finito rifà i file che vengono dal survey, non lui."""
+    assert survey() == 0
+    path = survey.dir / "survey/survey.md"
+    path.write_text(path.read_text().replace("## Attacks", "## Known Attacks"))
+    assert survey("--resume", "w") == 0
+    assert "## Known Attacks" in path.read_text()
+    assert r"\section{Known Attacks}" in (survey.dir / "survey/survey.tex").read_text()
+    # Un ``write`` nuovo nello stesso run ricomincia, e non tocca ciò che non è suo.
+    (survey.dir / "survey/notes.txt").write_text("mie")
+    assert survey("--no-export") == 0
+    assert "## Attacks" in path.read_text()
+    assert files(survey) == {"survey.md", "provenance.json", "provenance.md", "figures",
+                             "old-1", "notes.txt"}
+    old = path.parent / "old-1"
+    assert "## Known Attacks" in (old / "survey.md").read_text()
+    assert {one.name for one in old.iterdir()} == FINISHED
+
+
+def test_a_survey_is_never_lost(survey, monkeypatch):  # noqa: F811
+    """Un ``write`` nuovo che si ferma, o senza un run: quello di prima resta."""
+    assert survey("--template", "ieeetran") == 0
+    assert "{IEEEtran}" in (survey.dir / "survey/survey.tex").read_text()
+    survey.llm.say["writer"] = [LLMUnavailable("giù")]
+    assert survey() == 3 and files(survey) == {"old-1"}
+
+    def closed(**options):
+        raise OSError("disco pieno")
+
+    monkeypatch.setattr(runs, "start_run", closed)
+    folder, cli = survey.dir.parents[1] / "survey", survey.index.corpus.cli
+    assert cli("write") == 0
+    (folder / "survey.md").write_text("mio")
+    assert cli("write") == 0
+    (folder / "survey.md").write_text("anche questo")
+    assert cli("write") == 0
+    assert [(folder / f"old-{n}/survey.md").read_text() for n in (1, 2)] == ["mio", "anche questo"]
+
+
+def test_the_latex_can_be_left_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(cfg.settings.output, "base_dir", str(tmp_path))
+    monkeypatch.setattr(cfg.settings.output, "generate_latex", False)
+    monkeypatch.setattr(cfg.settings.catalog, "path", str(tmp_path / "catalog.sqlite"))
+    Catalog(cfg.settings.catalog.path, create=True).close()
+    (tmp_path / "references.bib").write_text(
+        "@article{Zou_2023_GCG,\n  title = {T},\n  author = {A. Zou},\n  year = {2023}\n}\n")
+    path = survey_files.publish(
+        create_initial_state() | {"final_paper": "# A survey\n\nBy [Zou_2023_GCG].\n"})
+    assert path == tmp_path / "survey/survey.md" == survey_files.latest()
+    assert {one.name for one in path.parent.iterdir()} == {
+        "survey.md", "references_final.bib", "provenance.json", "provenance.md"}
+
+
+def test_latest_is_the_last_finished(tmp_path, monkeypatch):
+    monkeypatch.setattr(cfg.settings.output, "base_dir", str(tmp_path))
+    assert survey_files.latest() is None
+    for number, (run, name) in enumerate(
+            [("b", "survey.md"), ("a", "survey.md"), ("c", "draft.md")]):
+        path = tmp_path / "runs" / run / "survey" / name
+        path.parent.mkdir(parents=True)
+        path.write_text("x")
+        os.utime(path, (number, number))
+    assert survey_files.latest() == tmp_path / "runs/a/survey/survey.md"

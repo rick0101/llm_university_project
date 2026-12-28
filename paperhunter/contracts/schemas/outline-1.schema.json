@@ -1,0 +1,128 @@
+{
+  "$defs": {
+    "OutlineSection": {
+      "additionalProperties": false,
+      "description": "Una sezione del corpo: un titolo sopra le sue unità.",
+      "properties": {
+        "description": {
+          "default": "",
+          "description": "Che cosa tiene insieme le sue unità",
+          "title": "Description",
+          "type": "string"
+        },
+        "title": {
+          "minLength": 1,
+          "title": "Title",
+          "type": "string"
+        },
+        "units": {
+          "items": {
+            "$ref": "#/$defs/OutlineUnit"
+          },
+          "minItems": 1,
+          "title": "Units",
+          "type": "array"
+        }
+      },
+      "required": [
+        "title",
+        "units"
+      ],
+      "title": "OutlineSection",
+      "type": "object"
+    },
+    "OutlineUnit": {
+      "additionalProperties": false,
+      "description": "Una sottosezione: ciò che il Writer scrive in una volta.",
+      "properties": {
+        "also": {
+          "description": "Paper di un'altra unità, da richiamare soltanto",
+          "items": {
+            "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+            "type": "string"
+          },
+          "title": "Also",
+          "type": "array"
+        },
+        "description": {
+          "default": "",
+          "description": "Che cosa deve dire",
+          "title": "Description",
+          "type": "string"
+        },
+        "papers": {
+          "description": "I paper di cui parla",
+          "items": {
+            "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Papers",
+          "type": "array"
+        },
+        "title": {
+          "minLength": 1,
+          "title": "Title",
+          "type": "string"
+        },
+        "topics": {
+          "description": "Gli argomenti, in ordine",
+          "items": {
+            "type": "string"
+          },
+          "title": "Topics",
+          "type": "array"
+        }
+      },
+      "required": [
+        "title",
+        "papers"
+      ],
+      "title": "OutlineUnit",
+      "type": "object"
+    }
+  },
+  "$id": "paperhunter:outline/1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Il corpo del survey, ``outline/1``. Introduzione, sfide aperte e conclusione non ci sono:\nle aggiunge il codice.",
+  "properties": {
+    "made_by": {
+      "description": "``code``: le proposte del modello non andavano",
+      "enum": [
+        "model",
+        "code"
+      ],
+      "title": "Made By",
+      "type": "string"
+    },
+    "map_sha": {
+      "description": "``input_sha`` della mappa da cui viene",
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Map Sha",
+      "type": "string"
+    },
+    "schema": {
+      "const": "outline/1",
+      "default": "outline/1",
+      "title": "Schema",
+      "type": "string"
+    },
+    "sections": {
+      "items": {
+        "$ref": "#/$defs/OutlineSection"
+      },
+      "minItems": 1,
+      "title": "Sections",
+      "type": "array"
+    }
+  },
+  "required": [
+    "map_sha",
+    "made_by",
+    "sections",
+    "schema"
+  ],
+  "title": "Outline",
+  "type": "object"
+}

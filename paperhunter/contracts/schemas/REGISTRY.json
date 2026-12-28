@@ -1,0 +1,46 @@
+{
+  "contracts": {
+    "call": {
+      "call/1": "caea15e0d2fbde61f58762408711b806d2035a80f007f3d8d8e6587f7b72f7c8"
+    },
+    "card": {
+      "card/2": "cd99e399c64050eadd959b0b831a2e827503894a6cac8317d247264ee41b743f"
+    },
+    "checkpoint": {
+      "checkpoint/1": "1d396fc7885003f13b8374a731841099ed449602e94f329c1f277f72ff1e6263"
+    },
+    "context_pack": {
+      "context_pack/1": "c4f4bc42160ad9c868072b914fb45bdfb3e2965279357a4ae3f0374d5bbcba16"
+    },
+    "corpus_map": {
+      "corpus_map/1": "705c127819c62dbc37336541341bea73bb4e7d2eae397fe74c2b78005fb48728"
+    },
+    "corpus_release": {
+      "corpus_release/1": "6c8698ad5abeb54faac39f2f8ce269f95bf8635d8815768e687d8122a13c29d3"
+    },
+    "coverage": {
+      "coverage/1": "ec914359c1dc3450ec088ca6511aa4d0036d0bdd5409ed0fa5d0540a21d6ac2e"
+    },
+    "differences": {
+      "differences/1": "6fd62d7ae5524796b1f714da4ea329224917fc300d380be5b169ee3cce828190"
+    },
+    "index_manifest": {
+      "index_manifest/1": "845d4e4112f67462f9a138fc69e6e879e1d9d57117085709beead3fcde30c0b6"
+    },
+    "outline": {
+      "outline/1": "4c5c33141861b367430b1f38d4225b99aa534279476a80423ade991f21bafd96"
+    },
+    "passage": {
+      "passage/1": "9a974d312c3953bcaf0d180c58a9fbdeaae56e951d42fc96060bcca9f6261a2f"
+    },
+    "provenance": {
+      "provenance/3": "f18bc901ecaeff8b832d964b18ec50978842e9206814eb7f051559ffc93086ab"
+    },
+    "run_manifest": {
+      "run_manifest/1": "e7d8e6d10a25129ca0f3a92e081e224bafaf4f360fdc3a02dd5201a07a1d846c"
+    }
+  },
+  "generator": {
+    "pydantic": "2.12"
+  }
+}

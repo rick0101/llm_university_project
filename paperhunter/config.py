@@ -1,376 +1,222 @@
 """
-Configuration settings for PaperHunter / LLM Security Survey Generator.
+Le impostazioni di PaperHunter.
 
-Architettura a due livelli:
-- config.yaml  → tutti i parametri applicativi (modelli, chunk size, batch size, ecc.)
-- .env         → solo API keys e segreti (mai committati)
+- config.yaml              → tutti i parametri applicativi (modelli, percorsi, tetti di spesa, ...)
+- corpora/<nome>/corpus.yaml → il tema di un corpus e ciò che per lui cambia (``--corpus <nome>``)
+- .env                     → solo API keys e segreti (mai committati)
 
 Uso:
     from paperhunter.config import settings
-    print(settings.gemini.flash_model)
-    print(settings.google_api_key)
+    print(settings.openrouter.chat_model)
+    print(settings.qdrant.embedding_dimension)
+
+Chiavi tolte nelle versioni precedenti (``gemini:``, ``deepseek:``, i tier ``agents.*_model``,
+``summarization:``, ``embedding.huggingface_model``...) si caricano e si ignorano; un provider
+diverso da ``openrouter`` è un errore (``ConfigError``, exit 2).
 """
 
 from __future__ import annotations
 
-import os
+import logging
+import math
+import re
+import shlex
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
-from pydantic_settings import BaseSettings
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from pydantic_settings import BaseSettings, SettingsError
 
+from paperhunter.commands import CLI_COMMANDS, REMOVED_COMMANDS
+from paperhunter.errors import ConfigError
+
+logger = logging.getLogger("paperhunter.config")
+
+DEFAULT_CORPORA_DIR = "./corpora"
+CORPUS_NAME = "corpus.yaml"  # nella cartella di ogni corpus
+_CORPUS_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
+_WORD = re.compile(r"[^\W\d_][\w'’]*")
+_SMALL = frozenset("a an and as at by for from in into of on or over the to via with".split())
 
 # =============================================================================
 # Sotto-modelli Pydantic per ogni sezione del config.yaml
 # =============================================================================
 
-
-class GeminiConfig(BaseModel):
-    """Configurazione modelli Gemini (LLM + Embedding)."""
-    flash_model: str = "gemini-3-flash-preview"
-    pro_model: str = "gemini-3.1-pro-preview"
-    embedding_model: str = "gemini-embedding-2-preview"
-    temperature_flash: float = 0.1
-    temperature_pro: float = 0.3
-    max_output_tokens_flash: int = 4096
-    max_output_tokens_pro: int = 8192
-    timeout: int = 120
-    max_retries: int = 3
-    retry_strategy: str = "autonomous"  # "autonomous" | "interactive"
-
-    @field_validator("retry_strategy")
-    @classmethod
-    def validate_retry_strategy(cls, v: str) -> str:
-        allowed = {"autonomous", "interactive"}
-        if v not in allowed:
-            raise ValueError(
-                f"retry_strategy deve essere uno di {allowed}, ricevuto: {v}"
-            )
-        return v
+# Come correggere un provider tolto, per campo.
+_PROVIDER_HINTS = {
+    "llm_provider": (
+        "imposta \"openrouter\" o togli la riga dal config (e LLM_PROVIDER dall'ambiente o "
+        "dal .env)"
+    ),
+    "embedding.provider": (
+        "imposta embedding.provider: \"openrouter\" (il modello è embedding.model) o togli la "
+        "chiave dal config (e dalla variabile EMBEDDING dell'ambiente o del .env)"
+    ),
+}
 
 
-class DeepSeekConfig(BaseModel):
-    """Configurazione API DeepSeek nativa (OpenAI-compatible)."""
+def _only_openrouter(field: str, value: object) -> object:
+    """Unico provider ammesso: ``openrouter``; un valore vecchio dà un messaggio chiaro."""
+    if value != "openrouter":
+        raise ValueError(f"{field} {value!r} non è più supportato: {_PROVIDER_HINTS[field]}")
+    return value
 
-    api_base: str = "https://api.deepseek.com"
-    flash_model: str = "deepseek-v4-flash"
-    pro_model: str = "deepseek-v4-flash"
-    thinking_enabled: bool = True
-    reasoning_effort: Literal["high", "max"] = "high"
-    max_output_tokens_flash: int = 32768
-    max_output_tokens_pro: int = 65536
-    timeout: int = 1200
-    max_retries: int = 2
-    max_continuation_attempts: int = 2
-    retry_strategy: Literal["autonomous", "finite"] = "finite"
+
+def _slug(field: str, value: object) -> object:
+    """Uno slug di modello OpenRouter: spazi ai bordi tolti, mai vuoto."""
+    if not isinstance(value, str):
+        return value  # il tipo lo controlla pydantic
+    slug = value.strip()
+    if not slug:
+        raise ValueError(f"{field}: modello vuoto")
+    return slug
 
 
 class EmbeddingConfig(BaseModel):
-    """Embedding indipendenti dal provider LLM.
+    """Embedding via OpenRouter; la dimensione è ``qdrant.embedding_dimension``."""
 
-    DeepSeek non espone un endpoint embedding: in modalità DeepSeek viene
-    quindi usato un modello Hugging Face locale, evitando qualsiasi chiamata
-    a Google.
-    """
+    provider: Literal["openrouter"] = "openrouter"
+    model: str = "google/gemini-embedding-2"
 
-    provider: Literal["huggingface"] = "huggingface"
-    huggingface_model: str = "BAAI/bge-m3"
-    dimension: int = 1024
+    @field_validator("provider", mode="before")
+    @classmethod
+    def _check_provider(cls, v: object) -> object:
+        return _only_openrouter("embedding.provider", v)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _check_model(cls, v: object) -> object:
+        return _slug("embedding.model", v)
 
 
 class GrobidConfig(BaseModel):
     """Configurazione GROBID Docker per estrazione PDF strutturata."""
     base_url: str = "http://localhost:8070"
+    # Se indicata, l'ingest si rifiuta di partire con un'altra versione.
+    expected_version: Optional[str] = None
     timeout: int = 120
-    batch_size: int = 10
-    consolidate_header: bool = True
-    consolidate_citations: bool = True
-    include_raw_citations: bool = True
-
-
-class Neo4jConfig(BaseModel):
-    """Configurazione Neo4j Community Edition (opzionale, per GraphRAG)."""
-    enabled: bool = False
-    uri: str = "bolt://localhost:7687"
-    username: str = "neo4j"
-    password: str = "password"
-    database: str = "neo4j"
-
-
-class FigureExtractionConfig(BaseModel):
-    """Configurazione estrazione figure; disabilitata nel profilo DeepSeek-only."""
-    enabled: bool = False
-    vision_model: str = "gemini-2.5-flash"  # Modello con supporto Vision
-    min_width: int = 150         # Larghezza minima immagine in pixel
-    min_height: int = 150        # Altezza minima immagine in pixel
-    max_figures_per_paper: int = 10  # Massimo figure processate per paper
-    figures_dir: str = "./output/figures"  # Directory per salvare le immagini estratte
-
-
-class ImageFilteringConfig(BaseModel):
-    """Configurazione filtro immagini; disabilitato nel profilo DeepSeek-only."""
-    enabled: bool = False
-    # --- Filtro Euristico (Stage 1) ---
-    min_aspect_ratio: float = 0.3
-    max_aspect_ratio: float = 4.0
-    min_color_entropy: float = 3.0
-    min_edge_density: float = 0.05
-    skip_first_page: bool = True
-    skip_last_page: bool = True
-    relevance_threshold: float = 0.5
-    # --- Filtro Embedding Multimodale (Stage 2) ---
-    embedding_filter_enabled: bool = False
-    embedding_similarity_threshold: float = 0.3
-
-    @field_validator("min_aspect_ratio")
-    @classmethod
-    def validate_min_aspect_ratio(cls, v: float) -> float:
-        if not (0.0 < v <= 1.0):
-            raise ValueError(f"min_aspect_ratio deve essere in (0.0, 1.0], ricevuto: {v}")
-        return v
-
-    @field_validator("max_aspect_ratio")
-    @classmethod
-    def validate_max_aspect_ratio(cls, v: float) -> float:
-        if not (1.0 <= v <= 20.0):
-            raise ValueError(f"max_aspect_ratio deve essere in [1.0, 20.0], ricevuto: {v}")
-        return v
-
-    @field_validator("min_color_entropy")
-    @classmethod
-    def validate_min_color_entropy(cls, v: float) -> float:
-        if not (0.0 <= v <= 8.0):
-            raise ValueError(f"min_color_entropy deve essere in [0.0, 8.0], ricevuto: {v}")
-        return v
-
-    @field_validator("min_edge_density")
-    @classmethod
-    def validate_min_edge_density(cls, v: float) -> float:
-        if not (0.0 <= v <= 1.0):
-            raise ValueError(f"min_edge_density deve essere in [0.0, 1.0], ricevuto: {v}")
-        return v
-
-    @field_validator("relevance_threshold")
-    @classmethod
-    def validate_relevance_threshold(cls, v: float) -> float:
-        if not (0.0 <= v <= 1.0):
-            raise ValueError(f"relevance_threshold deve essere in [0.0, 1.0], ricevuto: {v}")
-        return v
-
-    @field_validator("embedding_similarity_threshold")
-    @classmethod
-    def validate_embedding_similarity_threshold(cls, v: float) -> float:
-        if not (0.0 <= v <= 1.0):
-            raise ValueError(f"embedding_similarity_threshold deve essere in [0.0, 1.0], ricevuto: {v}")
-        return v
+    # Per un PDF: quante volte si ritenta e quanti secondi si aspetta la prima (poi il doppio).
+    max_retries: int = Field(2, ge=0)
+    retry_wait: float = Field(5.0, ge=0)
+    # Dopo tanti PDF di fila senza una risposta utile il guasto è del servizio: ci si ferma.
+    breaker_failures: int = Field(8, ge=1)
 
 
 class QdrantConfig(BaseModel):
-    """Configurazione Qdrant per vector store (locale, senza server)."""
-    persist_dir: str = "./qdrant_db"
-    collection_paper_chunks: str = "paper_chunks"
-    collection_l1_summaries: str = "l1_summaries"
-    collection_l2_summaries: str = "l2_summaries"
-    collection_l1_5_summaries: str = "l1_5_summaries"
-    collection_graph_communities: str = "graph_communities"
-    collection_figure_descriptions: str = "figure_descriptions"
-    collection_image_embeddings: str = "image_embeddings"
-    embedding_dimension: int = 3072
-    # Gli embedding multimodali Gemini (immagine ↔ testo) hanno uno spazio separato.
-    image_embedding_dimension: int = 3072
-    distance_metric: str = "Cosine"
-
-    @field_validator("distance_metric")
-    @classmethod
-    def validate_distance_metric(cls, v: str) -> str:
-        allowed = {"Cosine", "Euclid", "Dot"}
-        if v not in allowed:
-            raise ValueError(f"distance_metric deve essere uno di {allowed}, ricevuto: {v}")
-        return v
-
-
-class SemanticScholarConfig(BaseModel):
-    """Configurazione Semantic Scholar Academic Graph API."""
-    base_url: str = "https://api.semanticscholar.org/graph/v1"
-    rate_limit_rpm: int = 100
-    rate_limit_rpm_authenticated: int = 100
-    fields: str = "title,authors,year,venue,journal,citationCount,influentialCitationCount,fieldsOfStudy,publicationDate,externalIds,abstract,citationStyles"
-    search_fields: str = "title,authors,year,venue,externalIds,abstract,citationCount"
-    max_retries: int = 3
-    timeout: int = 30
-    cache_dir: str = "./cache/semantic_scholar"
+    """``embedding_dimension`` è l'unica dimensione dei vettori: quella che si chiede al modello di
+    embedding e quella della collezione dei passaggi (``index.dir``)."""
+    embedding_dimension: int = Field(3072, ge=1)
 
 
 class IngestionConfig(BaseModel):
     """Configurazione pipeline di ingestion incrementale."""
     pdf_base_dir: str = "./scaricati"
-    hash_registry_path: str = "./data/hash_registry.json"
-    chunk_size: int = 1500
-    chunk_overlap: int = 200
-    batch_size: int = 10
+    tei_dir: str = "./data/tei"  # il TEI di GROBID di ogni documento
+    hash_registry_path: str = "./data/hash_registry.json"  # della v3.6: lo legge corpus migrate
     fallback_to_pymupdf: bool = True
-    use_best_fit_packing: bool = True  # Best-fit bin packing post-segmentazione GROBID
-    papers_per_category: int = 100  # Numero target di paper per categoria (usato per budget)
-    category_mapping: dict[str, str] = Field(default_factory=lambda: {
-        "Prompt_injections1": "Prompt Injection",
-        "Hallucinations1": "LLM Hallucinations",
-        "Data_and_Model_Poisoning1": "Data and Model Poisoning",
-        "Adversarial_Code1": "Adversarial Attacks",
-    })
+    # Come si chiama una cartella dei PDF, se il suo nome non basta.
+    category_mapping: dict[str, str] = Field(default_factory=dict)
 
 
-class L2RecencyTiersConfig(BaseModel):
-    """Soglie di compressione per recency nei summary L2 (anni fa)."""
-    full: int = 2       # Paper ≤ full anni: testo L1 completo
-    reduced: int = 4    # Paper full+1 → reduced anni: ~70% del testo
-    compressed: int = 999  # Paper > reduced anni: solo key_contributions + testing
+class PassagesConfig(BaseModel):
+    """I passaggi, le unità dell'indice (``paperhunter.ingestion.passages``): dove si salvano e
+    quanto sono lunghi, in token stimati (``token_counter.estimate_tokens``)."""
+    dir: str = "./data/passages"
+    min_tokens: int = Field(300, ge=1)
+    target_tokens: int = 450  # oltre, un passaggio è più lungo di quanto si vorrebbe
+    max_tokens: int = 600  # oltre, solo una frase che da sola è più lunga
+
+    @model_validator(mode="after")
+    def _in_order(self) -> PassagesConfig:
+        if not self.min_tokens <= self.target_tokens <= self.max_tokens:
+            raise ValueError("passages: deve essere min_tokens ≤ target_tokens ≤ max_tokens")
+        return self
 
 
-class ClusteringConfig(BaseModel):
-    """Configurazione clustering semantico RAPTOR (L1 → L1.5)."""
-    max_cluster_size: int = 20
-    similarity_threshold: float = 0.75
-
-    @field_validator("max_cluster_size")
-    @classmethod
-    def validate_max_cluster_size(cls, v: int) -> int:
-        if not (5 <= v <= 100):
-            raise ValueError(
-                f"max_cluster_size deve essere tra 5 e 100, ricevuto: {v}"
-            )
-        return v
-
-    @field_validator("similarity_threshold")
-    @classmethod
-    def validate_similarity_threshold(cls, v: float) -> float:
-        if not (0.0 < v < 1.0):
-            raise ValueError(
-                f"similarity_threshold deve essere tra 0.0 e 1.0 (esclusi), ricevuto: {v}"
-            )
-        return v
+class IndexConfig(BaseModel):
+    """L'indice dei passaggi (``paperhunter.indexing.vector_index``)."""
+    dir: str = "./data/qdrant_v4"
+    # I vettori già pagati (``paperhunter.indexing.embedder``): l'indice si rifà da qui gratis.
+    vectors_path: str = "./data/vectors.sqlite"
 
 
-class SummarizationConfig(BaseModel):
-    """Configurazione hierarchical summarization (L1 + L2)."""
-    l1_max_tokens: int = 2000
-    l2_max_tokens: int = 6000
-    l2_invalidation_threshold: int = 1
-    use_pro_for_l1: bool = True
-    use_pro_for_l2: bool = True
-    allow_flash_fallback: bool = False  # Se False, non degrada mai a Flash per task complessi
-    pro_max_retries: int = 6           # Retry pazienti per Pro (con delay lunghi)
-    pro_base_delay: float = 15.0       # Delay base tra retry Pro (secondi)
-    max_context_tokens: int = 150_000  # Budget token massimo per singola chiamata LLM
-    l1_target_chars_auto: bool = True  # Se True, calcola target L1 chars in base a papers_per_category
-    l1_min_chars: int = 2000           # Floor: un L1 non sarà mai più corto di così
-    l2_recency_tiers: L2RecencyTiersConfig = Field(default_factory=L2RecencyTiersConfig)
+class CardsConfig(BaseModel):
+    """Le schede dei paper (``paperhunter.cards``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dir: str = "./data/cards"  # si pagano: non cancellarla
+    workers: int = Field(4, ge=1)  # richieste insieme
+    # Su 10 paper veri: 10 schede valide invece di 7, e il doppio dei confronti; costa 3-4 volte.
+    thinking: bool = True
+    appendix: bool = False  # anche le appendici nel testo dato al modello
+    # Impronte di prompt di prima, le cui schede valgono ancora.
+    accepted_prompts: list[str] = Field(default_factory=list)
 
 
-class VenueRankingConfig(BaseModel):
-    """Configurazione venue ranking post-RRF nel HybridRetriever."""
-    enabled: bool = True
-    tier1_boost: float = 0.15    # Boost per Tier 1 (NeurIPS, ICML, ACL, ...)
-    tier2_boost: float = 0.05    # Boost per Tier 2 (workshop, AAAI, ...)
-    tier3_penalty: float = 0.05  # Penalità per Tier 3 (arXiv preprint, ...)
+class CatalogConfig(BaseModel):
+    """Catalogo del corpus: lavori, documenti e chiavi (``paperhunter.catalog``)."""
+    path: str = "./data/catalog.sqlite"
+
+
+class ResolveConfig(BaseModel):
+    """Le fonti del resolver bibliografico (``paperhunter.resolve.sources``)."""
+    # Dal dump, con «python -m» sul modulo dblp_dump; vuoto: DBLP non si usa.
+    dblp_index: str = "./data/dblp.sqlite"
+    cache_path: str = "./cache/resolve.sqlite"  # le risposte di Crossref e arXiv
+    cache_days: float = Field(30, gt=0)  # dopo, si chiede di nuovo
+    # La variabile d'ambiente con l'indirizzo da dare a Crossref, che in cambio risponde meglio.
+    contact_env: str = "CROSSREF_MAILTO"
 
 
 class RetrievalConfig(BaseModel):
-    """Configurazione hybrid retrieval (vector + BM25 + GraphRAG)."""
-    vector_weight: float = 0.6
-    bm25_weight: float = 0.3
-    graph_weight: float = 0.1
-    top_k_vector: int = 20
-    top_k_bm25: int = 20
-    top_k_final: int = 10
-    rerank_batch_size: int = 20
-    bm25_index_path: str = "./data/bm25_index.pkl"
-    recency_boost: float = 0.1  # Boost temporale post-RRF (0.0 = disabilitato)
-    venue_ranking_enabled: bool = True
-    venue_tier1_boost: float = 0.15
-    venue_tier2_boost: float = 0.05
-    venue_tier3_penalty: float = 0.05
-    venue_ranking: VenueRankingConfig = Field(default_factory=VenueRankingConfig)
+    """La ricerca (``indexing.retrieval_service``)."""
+    prefetch: int = Field(50, ge=1)  # passaggi chiesti a ognuno dei due canali
+    rrf_k: int = Field(60, ge=1)
 
 
 class AgentsConfig(BaseModel):
     """Configurazione pipeline multi-agente (LangGraph)."""
     max_writer_iterations: int = 4
-    min_section_words: int = 500
-    max_section_words: int = 3000
-    verification_threshold: float = 1.0
     min_citations_per_section: int = Field(
         5,
         ge=1,
         description="Numero minimo di fonti distinte richieste per ogni sezione verificata",
     )
-    planner_model: str = "pro"
-    writer_model: str = "pro"
-    critic_model: str = "flash"
-    assembler_model: str = "pro"
-    writer_max_context_chars: int = 60_000  # Max chars contesto per singola sezione writer
-    writer_budget_mode: str = "fixed"  # full evidence budget per section
-    writer_mode: str = "static"  # one grounded call, no repeated ReAct turns
-    force_rewrite: bool = False  # Se True, riscrive tutto ignorando i checkpoint per-sezione
+    writer_context_tokens: int = Field(30_000, ge=1)  # il contesto di una sezione
+    critic_two_pass: bool = True  # le prime stesure si rileggono intere, e poi tutto il survey
 
-    # --- v3.6 Hardening (C4) ---
-    citation_whitelist_strict: bool = Field(
-        True,
-        description="Se True, il writer rifiuta citazioni di paper non in whitelist (is_citable=True)",
-    )
-    critic_two_pass: bool = Field(
-        True,
-        description="Se True, il critic esegue Pass 1 (atomic claim verification) + Pass 2 (holistic coherence)",
-    )
-    critic_atomic_verification: bool = Field(
-        True,
-        description="Se True, quando un paper ha L1.claims il critic verifica il claim citato (non un chunk a caso)",
-    )
-    use_cross_encoder_reranker: bool = Field(
-        False,
-        description="Se True, usa cross-encoder per rerank top-20→top-10 (Phase 3.5, opzionale)",
-    )
-    cross_encoder_model: str = Field(
-        "BAAI/bge-reranker-v2-m3",
-        description="Modello cross-encoder HuggingFace per rerank",
-    )
 
-    @field_validator("planner_model", "writer_model", "critic_model", "assembler_model")
+class SurveyConfig(BaseModel):
+    """Di che cosa parla il survey. Entra nei prompt (``utils.prompt_loader``), che per il resto
+    valgono per ogni tema: qui, e in ``output.title``, sta tutto ciò che è di un tema solo."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    topic: str = ""  # in inglese, come si direbbe dopo «a survey on»
+    scope: str = ""  # che cosa sta dentro e che cosa fuori, se il tema da solo non lo dice
+
+    @field_validator("topic", "scope")
     @classmethod
-    def validate_model_choice(cls, v: str) -> str:
-        allowed = {"flash", "pro"}
-        if v not in allowed:
-            raise ValueError(f"Modello deve essere 'flash' o 'pro', ricevuto: {v}")
-        return v
-
-    @field_validator("writer_budget_mode")
-    @classmethod
-    def validate_writer_budget_mode(cls, v: str) -> str:
-        allowed = {"fixed", "proportional"}
-        if v not in allowed:
-            raise ValueError(f"writer_budget_mode deve essere uno di {allowed}, ricevuto: {v}")
-        return v
-
-    @field_validator("writer_mode")
-    @classmethod
-    def validate_writer_mode(cls, v: str) -> str:
-        allowed = {"static", "agentic", "prefetch_agentic"}
-        if v not in allowed:
-            raise ValueError(f"writer_mode deve essere 'static' o 'agentic', ricevuto: {v}")
-        return v
+    def _one_line(cls, v: str) -> str:
+        return " ".join(v.split())
 
 
 class OutputConfig(BaseModel):
     """Configurazione output e post-processing."""
     base_dir: str = "./output"
-    versions_dir: str = "./output/versions"
-    checkpoints_dir: str = "./output/.checkpoints"
-    provenance_dir: str = "./output/provenance"
+    title: str = ""  # vuoto: «A Survey on», e il tema (``Settings.title``)
     latex_template: str = "acl"
     generate_latex: bool = True
-    generate_bibtex: bool = True
-    generate_provenance_json: bool = True
 
     @field_validator("latex_template")
     @classmethod
@@ -381,137 +227,196 @@ class OutputConfig(BaseModel):
         return v
 
 
+SourceName = Literal["arxiv", "openalex", "semantic_scholar", "huggingface"]
+
+
 class SearchConfig(BaseModel):
-    """Configurazione ricerca paper (legacy PaperHunter)."""
-    max_results_per_source: int = 20
-    default_categories: list[str] = Field(default_factory=lambda: ["cs.CL", "cs.AI", "cs.CR", "cs.LG"])
+    """Il comando ``search`` (``paperhunter.search``)."""
+    sources: list[SourceName] = Field(
+        default_factory=lambda: ["arxiv", "openalex", "semantic_scholar"], min_length=1)
+    max_results_per_source: int = Field(50, ge=1, le=100)  # per ogni domanda
+    arxiv_categories: list[str] = Field(default_factory=list)  # vuoto: tutte
+    checkpoint_dir: str = "./cache/search_checkpoints"  # una ricerca per file
 
 
 class DownloadConfig(BaseModel):
     """Configurazione download PDF."""
     download_dir: str = "./scaricati"
     timeout: int = 30
-    headless: bool = True
-    request_delay: float = 1.0
-    playwright_delay: float = 2.0
+    request_delay: float = 1.0  # secondi fra due richieste allo stesso sito
+    together: int = Field(6, ge=1)  # paper insieme
 
 
 class RateLimitingConfig(BaseModel):
-    """Configurazione rate limiting globale per tutte le API."""
-    gemini_rpm: int = 15
-    gemini_daily_limit: int = 1500
-    semantic_scholar_rpm: int = 100
-    grobid_concurrent: int = 5
+    """Quante richieste insieme; OpenRouter non ha limiter."""
+    grobid_concurrent: int = Field(4, ge=1)
+
+
+def _without(values: dict, removed: frozenset[str], where: str) -> dict:
+    """Le voci di una mappa della config, senza quelle che non servono più."""
+    for name in sorted(removed & set(values)):
+        logger.warning("%s: «%s» non c'è più, la voce è ignorata", where, name)
+    return {name: value for name, value in values.items() if name not in removed}
 
 
 class OpenRouterConfig(BaseModel):
-    """Configurazione OpenRouter come fallback per Google Gemini.
+    """Client OpenRouter unico: modelli per ruolo, generazione e tentativi.
 
-    OpenRouter è un API gateway OpenAI-compatibile che instrada a vari
-    provider (Anthropic, Google, Meta, ecc.). Usato come fallback quando
-    tutte le retry con l'API Google diretta falliscono.
+    Il modello di un ruolo di chat è ``role_models.get(ruolo, chat_model)`` (ruoli in
+    ``paperhunter.llm.roles``; una chiave che non è un ruolo di chat è un errore). Che cosa usare
+    davvero lo dice ``config.yaml``: questi valori sono solo il punto di partenza.
     """
-    enabled: bool = False  # Se True, fallback a OpenRouter quando Google fallisce
+
     api_base: str = "https://openrouter.ai/api/v1"
-    flash_model: str = "google/gemini-3-flash-preview"  # Equivalente Flash economico
-    pro_model: str = "google/gemini-3.1-pro-preview"  # Equivalente Pro potente
-    temperature_flash: float = 0.1
-    temperature_pro: float = 0.3
-    max_output_tokens_flash: int = 4096
-    max_output_tokens_pro: int = 8192
-    timeout: int = 300  # Timeout in secondi
-    max_retries: int = 3  # Retry con OpenRouter
+    chat_model: str = "deepseek/deepseek-v4.1-flash"
+    role_models: dict[str, str] = Field(default_factory=dict)
+    thinking_enabled: bool = True
+    reasoning_effort: Literal["high", "max"] = "high"
+    # Per i ruoli che ne vogliono un altro. Ai giudici si chiede sempre "max".
+    role_efforts: dict[str, Literal["high", "max"]] = Field(default_factory=dict)
+    # Lo stesso per i token d'uscita: di un modello caro OpenRouter vuole in cassa il massimo.
+    role_max_output_tokens: dict[str, Annotated[int, Field(ge=1)]] = Field(default_factory=dict)
+    max_output_tokens: int = Field(32768, ge=1)
+    timeout: int = Field(1200, ge=1)  # secondi senza ricevere niente, non la durata
+    # Tetto dei tentativi per richiesta: una chiamata può chiederne meno, mai di più.
+    max_retries: int = Field(2, ge=0)
+    # Minuti, in tutto, in cui si aspetta un servizio giù o pieno prima di contare i tentativi.
+    outage_minutes: int = Field(0, ge=0)
+    max_continuation_attempts: int = Field(2, ge=0)
+    # Chi provare per primo fra i fornitori di uno stesso modello; None: OpenRouter distribuisce le
+    # richieste, di preferenza a chi costa meno.
+    provider_sort: Optional[Literal["price", "throughput", "latency"]] = None
+    # Mai un fornitore che costa più di tante volte il più economico, per i token d'uscita.
+    max_price_ratio: Optional[float] = Field(None, ge=1)
+
+    @field_validator("chat_model", mode="before")
+    @classmethod
+    def _check_chat_model(cls, v: object) -> object:
+        return _slug("openrouter.chat_model", v)
+
+    @field_validator("role_models")
+    @classmethod
+    def _check_role_models(cls, v: dict[str, str]) -> dict[str, str]:
+        from paperhunter.llm.roles import CHAT_ROLES, REMOVED_ROLES
+
+        v = _without(v, REMOVED_ROLES, "openrouter.role_models")
+        unknown = sorted(set(v) - set(CHAT_ROLES))
+        if unknown:
+            raise ValueError(
+                f"openrouter.role_models: ruoli sconosciuti {unknown}; ruoli di chat: "
+                f"{', '.join(CHAT_ROLES)} (il modello dell'embedding è embedding.model)"
+            )
+        empty = sorted(role for role, slug in v.items() if not slug.strip())
+        if empty:
+            raise ValueError(f"openrouter.role_models: modello vuoto per {empty}")
+        return {role: slug.strip() for role, slug in v.items()}
+
+    @field_validator("role_efforts", "role_max_output_tokens")
+    @classmethod
+    def _check_role_limits(cls, v: dict[str, Any]) -> dict[str, Any]:
+        from paperhunter.llm.roles import CHAT_ROLES
+
+        known = [role for role in CHAT_ROLES if role not in ("critic", "judge", "council")]
+        if unknown := sorted(set(v) - set(known)):
+            raise ValueError(f"openrouter: {unknown} non può avere un limite suo; ruoli: "
+                             f"{', '.join(known)} (ai giudici si chiede sempre il massimo)")
+        return v
+
+    @model_validator(mode="after")
+    def _check_judges(self) -> OpenRouterConfig:
+        more = [self.role_models[role] for role in ("judge", "council") if role in self.role_models]
+        models = [self.role_models.get("critic", self.chat_model), *more]
+        if len(set(models)) < len(models):
+            raise ValueError("openrouter.role_models: due letture dello stesso modello non sono "
+                             f"due giudici ({', '.join(models)})")
+        if "council" in self.role_models and "judge" not in self.role_models:
+            raise ValueError("openrouter.role_models: council è il terzo giudice, manca il secondo "
+                             "(judge)")
+        return self
 
 
-class EvolutionConfig(BaseModel):
-    """Configurazione Self-Evolution System (lessons from failures)."""
-    enabled: bool = True
-    lessons_path: str = "./data/evolution/lessons.jsonl"
-    half_life_days: float = 30.0
-    expiry_days: float = 90.0
-    max_overlay_lessons: int = 5
-    max_overlay_chars: int = 2000
-    auto_prune: bool = True
+def _positive_eur(field: str, value: object) -> object:
+    """Un tetto in €: numero finito > 0 (un booleano non è un numero), o la parola ``none``: nessun
+    tetto. Un campo lasciato vuoto non lo toglie."""
+    if value == "none":
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field}: atteso un numero di euro, o none, trovato {value!r}")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{field}: il tetto deve essere un numero finito > 0, trovato {value!r}")
+    return float(value)
 
 
-class FigureAgentConfig(BaseModel):
-    """Configurazione FigureAgent; disabilitato nel profilo DeepSeek-only."""
-    enabled: bool = False
-    min_figures: int = 3
-    max_figures: int = 8
-    max_iterations: int = 3
-    output_format: str = "markdown"
-    dpi: int = 300
-    style: str = "seaborn-v0_8-paper"
-    figures_dir: str = "./output/generated_figures"
+class BudgetConfig(BaseModel):
+    """Tetto di spesa di un comando nel suo run, in € con 1 $ contato come 1 €.
 
+    Il tetto di un comando è ``commands[comando]`` se c'è, altrimenti ``default_eur``;
+    ``--budget-eur`` sulla riga di comando li sostituisce (e non entra nelle impronte del run).
+    Conta la spesa del comando nel run (anche quella dei suoi avvii precedenti, per ``write
+    --resume``), non quella degli altri comandi con lo stesso ``--run-id``. Le chiavi di
+    ``commands`` devono essere comandi della CLI (``paperhunter.commands``). Un ``commands`` nel
+    file sostituisce per intero quello di default. ``none`` (None) è nessun tetto.
+    """
 
-class SkillsConfig(BaseModel):
-    """Configurazione Skill Injection (prompt overlay persistenti)."""
-    enabled: bool = True
-    skills_dir: str = "./data/skills"
-    max_total_chars: int = 4000
+    model_config = ConfigDict(extra="forbid")
+
+    default_eur: Optional[float] = 1.0
+    commands: dict[str, Optional[float]] = Field(
+        default_factory=lambda: {"write": 2.0, "index": 2.0, "cards": 2.0}
+    )
+
+    @field_validator("default_eur", mode="before")
+    @classmethod
+    def _check_default(cls, v: object) -> object:
+        return _positive_eur("budget.default_eur", v)
+
+    @field_validator("commands", mode="before")
+    @classmethod
+    def _check_commands(cls, v: object) -> object:
+        if not isinstance(v, dict):
+            return v  # il tipo lo controlla pydantic
+        v = _without(v, REMOVED_COMMANDS, "budget.commands")
+        unknown = sorted(str(name) for name in v if name not in CLI_COMMANDS)
+        if unknown:
+            raise ValueError(
+                f"budget.commands: comandi sconosciuti {unknown}; comandi della CLI: "
+                f"{', '.join(sorted(CLI_COMMANDS))}"
+            )
+        return {name: _positive_eur(f"budget.commands.{name}", value)
+                for name, value in v.items()}
 
 
 class CitabilityConfig(BaseModel):
-    """Configurazione Two-Tier Corpus (v3.6).
+    """Che cosa l'export finale pretende da ogni opera citata.
 
-    Determina quali paper possono essere citati nel survey.
-    Tutti i paper vengono comunque ingeriti (chunks, L1, L1.5, L2),
-    ma solo i ``is_citable=True`` finiscono nel master ``references.bib``
-    e vengono passati al writer come whitelist.
+    Sempre una voce BibTeX uguale a quella verificata e un'identità in DBLP, Crossref (DOI) o arXiv
+    (``latex_exporter.validate_citation_integrity``).
     """
     require_dblp: bool = Field(
-        True,
-        description="Se True, solo paper con bibtex_source='dblp' sono citable",
-    )
-    allow_s2_high_conf: bool = Field(
         False,
-        description="Se True, paper non-DBLP con S2 ad alta confidenza diventano citable",
-    )
-    s2_min_citation_count: int = Field(
-        50,
-        ge=0,
-        description="Threshold di citazioni S2 per qualificare 'high_conf' (se allow_s2_high_conf=True)",
-    )
-    write_uncited_audit_bib: bool = Field(
-        True,
-        description="Se True, salva references_uncited.bib parallelo per audit",
-    )
-    propagate_to_chunks: bool = Field(
-        True,
-        description="Se True, ogni PaperChunk eredita is_citable nel payload Qdrant (per filtri retrieval)",
-    )
-    verify_each_source: bool = Field(
-        True,
-        description="Se True, ogni fonte citable deve avere un record DBLP verificato individualmente",
-    )
-    fail_closed_on_dblp_error: bool = Field(
-        True,
-        description="Se True, errori/rete DBLP rendono il paper non-citable anziché usare fallback",
-    )
-    minimum_title_similarity: float = Field(
-        0.90,
-        ge=0.0,
-        le=1.0,
-        description="Similarità minima titolo per accettare un record DBLP",
-    )
-    require_author_match: bool = Field(
-        True,
-        description="Richiede che almeno un autore del paper coincida con il record DBLP",
-    )
-    require_exact_year: bool = Field(
-        True,
-        description="Richiede anno DBLP uguale quando l'anno sorgente è disponibile",
+        description="Se True, l'identità deve essere in DBLP",
     )
     final_latex_fail_on_error: bool = Field(
         True,
-        description="Blocca l'export LaTeX se una citazione è mancante, non DBLP o non verificata",
+        description="Blocca l'export LaTeX se una citazione è mancante o non verificata",
     )
 
 
+class StructureConfig(BaseModel):
+    """La struttura del survey."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    body_words: int = Field(14_000, ge=1000)  # parole del corpo
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_facets(cls, v: object) -> object:
+        return _without(v, frozenset({"facets"}), "structure") if isinstance(v, dict) else v
+
+
 class LoggingConfig(BaseModel):
-    """Configurazione logging (rich + tqdm)."""
+    """Messaggi a video e file di log (``utils/logging_setup.py``)."""
     level: str = "INFO"
     rich_enabled: bool = True
     log_file: str = "./logs/paperhunter.log"
@@ -542,24 +447,110 @@ def _find_project_root() -> Path:
 
 def _load_yaml_config(config_path: Optional[Path] = None) -> dict:
     """Carica la configurazione dal file YAML.
-    
+
     Args:
         config_path: Percorso esplicito al file YAML. Se None, cerca config.yaml
                      nella root del progetto.
-    
+
     Returns:
-        Dizionario con la configurazione. Vuoto se il file non esiste.
+        Dizionario con la configurazione: vuoto se il file è vuoto, o se manca il
+        ``config.yaml`` di default (valgono i default del codice).
+
+    Raises:
+        ConfigError: percorso esplicito che non esiste o non si legge, YAML non valido,
+            contenuto che non è una mappa o che ha chiavi non stringa.
     """
+    explicit = config_path is not None
     if config_path is None:
         config_path = _find_project_root() / "config.yaml"
-    
+
     if not config_path.exists():
+        if explicit:
+            raise ConfigError(f"File di config non trovato: {config_path}")
         return {}
-    
-    with open(config_path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
-    
-    return data if isinstance(data, dict) else {}
+
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
+        raise ConfigError(f"Config non leggibile ({config_path}): {e}") from e
+
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(
+            f"Config non valida ({config_path}): attesa una mappa YAML, trovato "
+            f"{type(data).__name__}"
+        )
+    bad_keys = [k for k in data if not isinstance(k, str)]
+    if bad_keys:
+        raise ConfigError(f"Config non valida ({config_path}): chiavi non stringa {bad_keys!r}")
+    return data
+
+
+def corpus_folder(name: str, corpora_dir: Any = None) -> Path:
+    """La cartella del corpus ``name``, che ci sia o no.
+
+    Raises:
+        ConfigError: non è il nome di una cartella.
+    """
+    if not _CORPUS_NAME.fullmatch(name):
+        raise ConfigError(f"{name!r} non può essere il nome di un corpus: lettere minuscole, "
+                          "cifre, trattini (al più 64)")
+    return Path(corpora_dir or settings.corpora_dir) / name
+
+
+def _of_corpus(data: dict, name: str, config_path: Optional[Path]) -> dict:
+    """La configurazione ``data`` (di ``config_path``) per il corpus ``name``: le cartelle sono le
+    sue, il tema e il titolo li dice il suo file, e tutto il resto è quello di ``data``, salvo ciò
+    che lui cambia."""
+    folder = corpus_folder(name, data.get("corpora_dir") or DEFAULT_CORPORA_DIR)
+    if not (folder / CORPUS_NAME).is_file():
+        there = sorted(path.parent.name for path in folder.parent.glob(f"*/{CORPUS_NAME}"))
+        cli = "paperhunter" + (f" --config {shlex.quote(str(config_path))}" if config_path else "")
+        raise ConfigError(f"nessun corpus {name!r} in {folder.parent}: " + (
+            f"ci sono {', '.join(there)}" if there else "non ce ne sono") +
+            f". Per farlo: «{cli} search --corpus {name} --topic TESTO», che ne cerca i paper, o "
+            f"«{cli} corpus new {name} --topic TESTO»")
+    mine = {
+        "ingestion": {"pdf_base_dir": "pdf", "tei_dir": "data/tei",
+                      "hash_registry_path": "data/hash_registry.json"},
+        "download": {"download_dir": "pdf"},
+        "search": {"checkpoint_dir": "searches"},
+        "passages": {"dir": "data/passages"},
+        "index": {"dir": "data/qdrant_v4", "vectors_path": "data/vectors.sqlite"},
+        "cards": {"dir": "data/cards"},
+        "catalog": {"path": "data/catalog.sqlite"},
+        "output": {"base_dir": "output"},
+    }
+    paths = {section: {key: str(folder / path) for key, path in some.items()}
+             for section, some in mine.items()}
+    # Ciò che in config.yaml è di un altro corpus.
+    inherited = {key: value for key, value in data.items() if key != "survey"}
+    paths["output"]["title"], paths["ingestion"]["category_mapping"] = "", None
+    # Una sezione senza più voci non cambia niente.
+    own = {key: value for key, value in _load_yaml_config(folder / CORPUS_NAME).items()
+           if value is not None}
+    return _merged(_merged(inherited, paths), own)
+
+
+def _merged(below: dict, above: dict) -> dict:
+    """``above`` sopra a ``below``, sezione per sezione; una voce ``None`` toglie quella sotto."""
+    found = dict(below)
+    for key, value in above.items():
+        if isinstance(value, dict) and isinstance(found.get(key), dict):
+            found[key] = _merged(found[key], value)
+        elif value is None:
+            found.pop(key, None)
+        else:
+            found[key] = value
+    return found
+
+
+def _load(config_path: Optional[Path], corpus: str) -> dict:
+    """Ciò che dicono i file: ``config.yaml`` e, se si lavora su un corpus, il suo."""
+    data = _load_yaml_config(config_path)
+    return _of_corpus(data, corpus, config_path) if corpus else data
 
 
 class Settings(BaseSettings):
@@ -573,65 +564,96 @@ class Settings(BaseSettings):
         from paperhunter.config import settings
         
         # Accesso a sotto-sezioni
-        settings.gemini.flash_model        # → "gemini-3-flash-preview"
-        settings.ingestion.chunk_size      # → 1500
-        settings.chroma.persist_dir        # → "./chroma_db"
-        
+        settings.openrouter.chat_model     # → "deepseek/deepseek-v4.1-flash-1214"
+        settings.passages.max_tokens       # → 600
+
         # API keys (da .env)
-        settings.google_api_key            # → "AIza..."
-        
-        # Backward compatibility
-        settings.llm_model                 # → alias per gemini.flash_model
+        settings.openrouter_api_key
     """
     
-    # --- Priorità Recency (globale) ---
-    recency_priority: bool = True  # Se True, paper recenti hanno priorità in ingestion, retrieval, L2
-
-    # --- Provider LLM testuale: policy DeepSeek-only ---
-    llm_provider: Literal["deepseek"] = "deepseek"
-    # Vision, embedding multimodali e FigureAgent restano hard-disabled: il
-    # profilo non dispone di Gemini e non deve elaborare/generare immagini.
-    visual_features_enabled: Literal[False] = False
+    # --- Provider LLM: solo OpenRouter ---
+    llm_provider: Literal["openrouter"] = "openrouter"
 
     # --- API Keys (da .env) ---
-    google_api_key_free: str = ""  # Chiave gratuita (prioritaria)
-    google_api_key: str = ""       # Chiave a pagamento (fallback)
-    deepseek_api_key: str = ""
-    anthropic_api_key: str = ""
     openrouter_api_key: str = ""
     semantic_scholar_api_key: str = ""
-    
+    openalex_api_key: str = ""
+
+    # --- I corpus, uno per cartella (``paperhunter.corpora``) ---
+    corpora_dir: str = DEFAULT_CORPORA_DIR
+    _corpus: str = PrivateAttr("")
+    _config: str = PrivateAttr("")
+
     # --- Sotto-configurazioni (da config.yaml) ---
-    gemini: GeminiConfig = Field(default_factory=GeminiConfig)
-    deepseek: DeepSeekConfig = Field(default_factory=DeepSeekConfig)
+    survey: SurveyConfig = Field(default_factory=SurveyConfig)
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     grobid: GrobidConfig = Field(default_factory=GrobidConfig)
-    neo4j: Neo4jConfig = Field(default_factory=Neo4jConfig)
     qdrant: QdrantConfig = Field(default_factory=QdrantConfig)
-    semantic_scholar: SemanticScholarConfig = Field(default_factory=SemanticScholarConfig)
     ingestion: IngestionConfig = Field(default_factory=IngestionConfig)
-    summarization: SummarizationConfig = Field(default_factory=SummarizationConfig)
+    passages: PassagesConfig = Field(default_factory=PassagesConfig)
+    index: IndexConfig = Field(default_factory=IndexConfig)
+    cards: CardsConfig = Field(default_factory=CardsConfig)
+    catalog: CatalogConfig = Field(default_factory=CatalogConfig)
+    resolve: ResolveConfig = Field(default_factory=ResolveConfig)
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     agents: AgentsConfig = Field(default_factory=AgentsConfig)
-    clustering: ClusteringConfig = Field(default_factory=ClusteringConfig)
-    figure_extraction: FigureExtractionConfig = Field(default_factory=FigureExtractionConfig)
-    image_filtering: ImageFilteringConfig = Field(default_factory=ImageFilteringConfig)
     openrouter: OpenRouterConfig = Field(default_factory=OpenRouterConfig)
+    budget: BudgetConfig = Field(default_factory=BudgetConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
     download: DownloadConfig = Field(default_factory=DownloadConfig)
     rate_limiting: RateLimitingConfig = Field(default_factory=RateLimitingConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
-    evolution: EvolutionConfig = Field(default_factory=EvolutionConfig)
-    figure_agent: FigureAgentConfig = Field(default_factory=FigureAgentConfig)
-    skills: SkillsConfig = Field(default_factory=SkillsConfig)
     citability: CitabilityConfig = Field(default_factory=CitabilityConfig)
+    structure: StructureConfig = Field(default_factory=StructureConfig)
     
     model_config = {
         "env_file": ".env",
         "env_file_encoding": "utf-8",
         "extra": "ignore",  # Ignora campi extra nel .env
     }
+
+    @field_validator("llm_provider", mode="before")
+    @classmethod
+    def _check_llm_provider(cls, v: object) -> object:
+        return _only_openrouter("llm_provider", v)
+
+    @property
+    def corpus(self) -> str:
+        """Il corpus su cui si lavora (``--corpus``); vuoto per quello di ``config.yaml``."""
+        return self._corpus
+
+    @property
+    def config_file(self) -> str:
+        """Il file letto (``--config``); vuoto per il ``config.yaml`` del progetto."""
+        return self._config
+
+    @property
+    def topic(self) -> str:
+        """Il tema del survey.
+
+        Raises:
+            ConfigError: non è scritto.
+        """
+        if not self.survey.topic:
+            raise ConfigError(
+                "manca il tema del survey: scrivi survey.topic in " + (
+                    str(corpus_folder(self.corpus, self.corpora_dir) / CORPUS_NAME)
+                    if self.corpus else "config.yaml") +
+                ", in inglese, come si direbbe dopo «a survey on»")
+        return self.survey.topic
+
+    @property
+    def acronyms(self) -> frozenset[str]:
+        """Le sigle scritte nel tema: chi legge il survey le conosce."""
+        return frozenset(re.findall(r"\b[A-Z]{2,8}(?=s?\b)", self.survey.topic))
+
+    @property
+    def title(self) -> str:
+        """Il titolo del survey: ``output.title``, o quello che viene dal tema."""
+        return self.output.title.strip() or "A Survey on " + _WORD.sub(
+            lambda word: word[0] if word[0] in _SMALL else word[0][0].upper() + word[0][1:],
+            self.topic)
 
     @classmethod
     def settings_customise_sources(
@@ -644,9 +666,8 @@ class Settings(BaseSettings):
     ):
         """Le variabili d'ambiente/.env sovrascrivono il profilo YAML.
 
-        ``config.yaml`` resta il default versionato, mentre
-        ``LLM_PROVIDER=google|deepseek`` deve poter selezionare il provider
-        senza modificare il repository.
+        ``config.yaml`` resta il default versionato; ambiente e ``.env`` lo correggono senza
+        modificare il repository (``LLM_PROVIDER`` ammette solo ``openrouter``).
         """
         return (
             env_settings,
@@ -655,123 +676,84 @@ class Settings(BaseSettings):
             file_secret_settings,
         )
     
-    # --- Proprietà backward-compatible ---
-    
-    @property
-    def llm_model(self) -> str:
-        """Modello LLM veloce del provider selezionato."""
-        if self.llm_provider == "deepseek":
-            return self.deepseek.flash_model
-        return self.gemini.flash_model
-    
-    @property
-    def heavy_llm_model(self) -> str:
-        """Modello LLM potente del provider selezionato."""
-        if self.llm_provider == "deepseek":
-            return self.deepseek.pro_model
-        return self.gemini.pro_model
-    
-    @property
-    def llm_temperature(self) -> float:
-        """Temperatura default; DeepSeek thinking ignora questo parametro."""
-        if self.llm_provider == "deepseek":
-            return 0.0
-        return self.gemini.temperature_flash
-    
-    @property
-    def max_results_per_source(self) -> int:
-        """Max risultati per fonte di ricerca. Backward compatible."""
-        return self.search.max_results_per_source
-    
-    @property
-    def default_categories(self) -> list[str]:
-        """Categorie ArXiv di default. Backward compatible."""
-        return self.search.default_categories
-    
-    @property
-    def request_delay(self) -> float:
-        """Delay tra richieste HTTP. Backward compatible."""
-        return self.download.request_delay
-    
-    @property
-    def playwright_delay(self) -> float:
-        """Delay per operazioni Playwright. Backward compatible."""
-        return self.download.playwright_delay
-    
-    @property
-    def download_dir(self) -> Path:
-        """Directory download. Backward compatible."""
-        return Path(self.download.download_dir)
-    
-    @property
-    def download_timeout(self) -> int:
-        """Timeout download. Backward compatible."""
-        return self.download.timeout
-    
-    @property
-    def headless(self) -> bool:
-        """Playwright headless mode. Backward compatible."""
-        return self.download.headless
 
-
-def _build_settings(config_path: Optional[Path] = None) -> Settings:
+def _build_settings(config_path: Optional[Path] = None, corpus: str = "") -> Settings:
     """Costruisce l'istanza Settings unendo YAML + .env.
     
     Args:
         config_path: Percorso esplicito al config.yaml (opzionale).
+        corpus: Il corpus su cui lavorare; vuoto per quello di config.yaml.
     
     Returns:
         Istanza Settings completamente inizializzata.
+
+    Raises:
+        ConfigError: file non valido (vedi ``_load_yaml_config``), valori che non passano la
+            validazione di ``Settings`` (file, variabili d'ambiente o ``.env``) o una variabile
+            d'ambiente che non si decodifica (``SettingsError``, es. JSON non valido).
     """
-    yaml_data = _load_yaml_config(config_path)
-    return Settings(**yaml_data)
+    yaml_data = _load(config_path, corpus)
+    try:
+        found = Settings(**yaml_data)
+    except (ValidationError, SettingsError) as e:
+        where = config_path or default_config_path()
+        raise ConfigError(f"Config non valida ({where}, " + (
+            f"{CORPUS_NAME} di {corpus}, " if corpus else "") + f"ambiente, .env): {e}") from e
+    found._corpus, found._config = corpus, str(config_path or "")
+    return found
 
 
-# Istanza globale singleton
+def default_config_path() -> Path:
+    """Il ``config.yaml`` letto senza ``--config``: quello della radice del progetto."""
+    return _find_project_root() / "config.yaml"
+
+
+class _FileOnlySettings(Settings):
+    """Settings del solo file YAML: niente variabili d'ambiente e niente ``.env``.
+
+    ``env_file=None``: la sorgente ``.env`` si costruisce comunque e, con un nome di file,
+    lo leggerebbe anche senza usarlo.
+    """
+
+    model_config = {"env_file": None}
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls,
+        init_settings,
+        env_settings,
+        dotenv_settings,
+        file_secret_settings,
+    ):
+        return (init_settings,)
+
+
+def load_file_settings(config_path: Optional[Path] = None, corpus: str = "") -> Settings:
+    """Settings costruiti dai soli file di config, per confrontarli con quelli effettivi.
+
+    Non legge l'ambiente né ``.env``. Solleva ``ConfigError`` se il file non si legge o non è
+    una mappa (vedi ``_load_yaml_config``) e ``ValidationError`` se il file da solo non è una
+    config valida (per esempio un valore che solo l'ambiente corregge).
+    """
+    return _FileOnlySettings(**_load(config_path, corpus))
+
+
+# Istanza globale singleton. Si costruisce all'import dal config.yaml di default: se quello è
+# rotto ogni comando esce con 2 (ConfigError), anche con un --config valido.
 settings = _build_settings()
 
 
-def reload_settings(config_path: Optional[Path] = None) -> Settings:
+def reload_settings(config_path: Optional[Path] = None, corpus: str = "") -> Settings:
     """Ricarica la configurazione (utile per test o cambio config a runtime).
     
     Args:
         config_path: Percorso esplicito al config.yaml (opzionale).
+        corpus: Il corpus su cui lavorare; vuoto per quello di config.yaml.
     
     Returns:
         Nuova istanza Settings.
     """
     global settings
-    settings = _build_settings(config_path)
+    settings = _build_settings(config_path, corpus)
     return settings
-
-
-def ensure_download_dir() -> Path:
-    """Assicura che la directory di download esista. Backward compatible."""
-    settings.download_dir.mkdir(parents=True, exist_ok=True)
-    return settings.download_dir
-
-
-def ensure_output_dirs() -> dict[str, Path]:
-    """Crea tutte le directory di output necessarie.
-    
-    Returns:
-        Dizionario {nome: Path} delle directory create.
-    """
-    dirs = {
-        "output": Path(settings.output.base_dir),
-        "versions": Path(settings.output.versions_dir),
-        "checkpoints": Path(settings.output.checkpoints_dir),
-        "provenance": Path(settings.output.provenance_dir),
-        "qdrant": Path(settings.qdrant.persist_dir),
-        "s2_cache": Path(settings.semantic_scholar.cache_dir),
-        "data": Path(settings.ingestion.hash_registry_path).parent,
-        "logs": Path(settings.logging.log_file).parent if settings.logging.log_file else None,
-    }
-    
-    created = {}
-    for name, path in dirs.items():
-        if path is not None:
-            path.mkdir(parents=True, exist_ok=True)
-            created[name] = path
-    
-    return created

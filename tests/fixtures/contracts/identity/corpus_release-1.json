@@ -1,0 +1,1 @@
+{"by_acquisition": {"manual": 1, "search": 2}, "by_category": {"LLM Hallucinations": 1, "Prompt Injection": 2}, "by_level": {"CANDIDATO": 1, "NON_RISOLTO": 2}, "columns": ["doc_id", "title"], "csv_file": "corpus_release.csv", "csv_sha256": "abababababababababababababababababababababababababababababababab", "documents": 3, "schema": "corpus_release/1"}

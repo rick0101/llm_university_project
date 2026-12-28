@@ -1,0 +1,130 @@
+{
+  "$defs": {
+    "CheckpointKey": {
+      "additionalProperties": false,
+      "description": "Con cosa è stato prodotto un checkpoint: si riprende solo se tutto è uguale ad adesso.\n\n``plan_sha256``: sha256 dell'outline dello stato in JSON canonico; ``index_sha256``: sha256\ndel manifest dell'indice dei passaggi, null se manca; ``models``: provider e modelli della\nconfig (nome → valore).",
+      "properties": {
+        "index_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "sha256 del manifest dell'indice dei passaggi, o null se manca",
+          "title": "Index Sha256"
+        },
+        "models": {
+          "description": "Provider e modelli della config",
+          "patternProperties": {
+            "^[a-z][a-z0-9_]*$": {
+              "type": "string"
+            }
+          },
+          "title": "Models",
+          "type": "object"
+        },
+        "plan_sha256": {
+          "description": "sha256 dell'outline (JSON canonico)",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Plan Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plan_sha256",
+        "index_sha256",
+        "models"
+      ],
+      "title": "CheckpointKey",
+      "type": "object"
+    },
+    "JsonValue": {}
+  },
+  "$id": "paperhunter:checkpoint/1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Un checkpoint di un run, ``checkpoint/1``.\n\n``seq`` è l'ordine nel run (1, 2, ...: mai l'orario del file); ``kind`` dice cosa c'è in\n``data``: ``pipeline`` lo stato dopo il nodo ``unit`` completato, con la sua ``phase``;\n``section`` la sezione ``unit`` scritta dal Writer (``phase`` null). ``data`` resta un oggetto\nJSON libero: la sua forma è quella dello stato e delle sezioni, non di questo contratto.\n\n``to_json()`` è la forma del file, a cui la scrittura aggiunge un a capo finale: una riga,\nUnicode letterale, chiavi nell'ordine dei campi e, dentro ``data``, nell'ordine in cui lo\nstato le ha (non ordinate: l'ordine delle sezioni dello stato si conserva alla ripresa).",
+  "properties": {
+    "data": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "description": "Stato della pipeline o sezione",
+      "title": "Data",
+      "type": "object"
+    },
+    "key": {
+      "$ref": "#/$defs/CheckpointKey",
+      "description": "Piano, indice e modelli del checkpoint"
+    },
+    "kind": {
+      "description": "Stato della pipeline o sezione",
+      "enum": [
+        "pipeline",
+        "section"
+      ],
+      "title": "Kind",
+      "type": "string"
+    },
+    "phase": {
+      "anyOf": [
+        {
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Fase dello stato dopo il nodo (pipeline), null per una sezione",
+      "title": "Phase"
+    },
+    "run_id": {
+      "description": "Run del checkpoint (nome della cartella)",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "title": "Run Id",
+      "type": "string"
+    },
+    "saved_at": {
+      "description": "Istante di scrittura",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})$",
+      "title": "Saved At",
+      "type": "string"
+    },
+    "schema": {
+      "const": "checkpoint/1",
+      "default": "checkpoint/1",
+      "title": "Schema",
+      "type": "string"
+    },
+    "seq": {
+      "description": "Ordine nel run (≥ 1)",
+      "minimum": 1,
+      "title": "Seq",
+      "type": "integer"
+    },
+    "unit": {
+      "description": "Nodo completato (pipeline) o chiave della sezione",
+      "minLength": 1,
+      "title": "Unit",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "seq",
+    "kind",
+    "unit",
+    "phase",
+    "saved_at",
+    "key",
+    "data",
+    "schema"
+  ],
+  "title": "RunCheckpoint",
+  "type": "object"
+}

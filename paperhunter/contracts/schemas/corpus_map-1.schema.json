@@ -1,0 +1,172 @@
+{
+  "$defs": {
+    "CorpusGroup": {
+      "additionalProperties": false,
+      "description": "Paper che parlano di cose vicine.",
+      "properties": {
+        "terms": {
+          "description": "Le parole che lo distinguono dagli altri",
+          "items": {
+            "type": "string"
+          },
+          "title": "Terms",
+          "type": "array"
+        },
+        "works": {
+          "description": "Dal più vicino al centro",
+          "items": {
+            "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Works",
+          "type": "array"
+        }
+      },
+      "required": [
+        "works",
+        "terms"
+      ],
+      "title": "CorpusGroup",
+      "type": "object"
+    },
+    "MappedWork": {
+      "additionalProperties": false,
+      "description": "Un paper nella mappa.",
+      "properties": {
+        "centrality": {
+          "description": "Coseno col centro del gruppo",
+          "maximum": 1,
+          "minimum": -1,
+          "title": "Centrality",
+          "type": "number"
+        },
+        "cited_by": {
+          "description": "Lavori del corpus che lo citano",
+          "minimum": 0,
+          "title": "Cited By",
+          "type": "integer"
+        },
+        "group": {
+          "description": "Il suo gruppo",
+          "title": "Group",
+          "type": "string"
+        },
+        "isolated": {
+          "description": "È tra i meno simili ai suoi vicini",
+          "title": "Isolated",
+          "type": "boolean"
+        },
+        "next_group": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Il più vicino degli altri",
+          "title": "Next Group"
+        },
+        "role": {
+          "description": "Il primo che vale, in quest'ordine",
+          "enum": [
+            "foundational",
+            "benchmark",
+            "outlier",
+            "central",
+            "member"
+          ],
+          "title": "Role",
+          "type": "string"
+        }
+      },
+      "required": [
+        "group",
+        "centrality",
+        "isolated",
+        "role",
+        "cited_by"
+      ],
+      "title": "MappedWork",
+      "type": "object"
+    }
+  },
+  "$id": "paperhunter:corpus_map/1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Mappa del corpus, ``corpus_map/1``. A parità d'ingresso è sempre la stessa.",
+  "properties": {
+    "groups": {
+      "additionalProperties": {
+        "$ref": "#/$defs/CorpusGroup"
+      },
+      "description": "Dal più grande",
+      "title": "Groups",
+      "type": "object"
+    },
+    "input_sha": {
+      "description": "Testi, modello dei vettori, regole, decisioni",
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Input Sha",
+      "type": "string"
+    },
+    "left_out": {
+      "description": "I lavori del corpus che non ci sono: il primo motivo che vale",
+      "patternProperties": {
+        "^[a-z][a-z0-9]*:\\S{1,256}$": {
+          "enum": [
+            "not_ingested",
+            "not_citable",
+            "related_survey",
+            "no_card",
+            "off_scope"
+          ],
+          "type": "string"
+        }
+      },
+      "title": "Left Out",
+      "type": "object"
+    },
+    "schema": {
+      "const": "corpus_map/1",
+      "default": "corpus_map/1",
+      "title": "Schema",
+      "type": "string"
+    },
+    "stability": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Quanto i gruppi restano gli stessi togliendo un paper su dieci (ARI)",
+      "title": "Stability"
+    },
+    "works": {
+      "description": "I paper da coprire nel survey",
+      "patternProperties": {
+        "^[a-z][a-z0-9]*:\\S{1,256}$": {
+          "$ref": "#/$defs/MappedWork"
+        }
+      },
+      "title": "Works",
+      "type": "object"
+    }
+  },
+  "required": [
+    "input_sha",
+    "groups",
+    "works",
+    "left_out",
+    "schema"
+  ],
+  "title": "CorpusMap",
+  "type": "object"
+}

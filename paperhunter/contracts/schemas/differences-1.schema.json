@@ -1,0 +1,71 @@
+{
+  "$defs": {
+    "Difference": {
+      "additionalProperties": false,
+      "description": "Un paper letto accanto a quelli che gli somigliano di più.",
+      "properties": {
+        "brings": {
+          "description": "Che cosa fa o trova solo lui; vuoto: niente",
+          "title": "Brings",
+          "type": "string"
+        },
+        "changes": {
+          "description": "Che cosa ne segue per gli altri",
+          "title": "Changes",
+          "type": "string"
+        },
+        "compare": {
+          "description": "Con chi confrontarlo, dal più utile",
+          "items": {
+            "pattern": "^[a-z][a-z0-9]*:\\S{1,256}$",
+            "type": "string"
+          },
+          "title": "Compare",
+          "type": "array"
+        },
+        "read_sha": {
+          "description": "Di ciò che il modello ha letto",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Read Sha",
+          "type": "string"
+        }
+      },
+      "required": [
+        "read_sha",
+        "brings",
+        "changes",
+        "compare"
+      ],
+      "title": "Difference",
+      "type": "object"
+    }
+  },
+  "$id": "paperhunter:differences/1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "I paper che somigliano meno agli altri, ``differences/1``.",
+  "properties": {
+    "papers": {
+      "description": "Quelli letti finora",
+      "patternProperties": {
+        "^[a-z][a-z0-9]*:\\S{1,256}$": {
+          "$ref": "#/$defs/Difference"
+        }
+      },
+      "title": "Papers",
+      "type": "object"
+    },
+    "schema": {
+      "const": "differences/1",
+      "default": "differences/1",
+      "title": "Schema",
+      "type": "string"
+    }
+  },
+  "required": [
+    "papers",
+    "schema"
+  ],
+  "title": "Differences",
+  "type": "object"
+}

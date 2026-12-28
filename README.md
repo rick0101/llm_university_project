@@ -2,6 +2,19 @@
 
 **End-to-end LLM Security Survey Generator — from PDF ingestion to Nature/ACL-style paper**
 
+> **L'articolo.** *PaperHunter: An Agentic Architecture for Auditable Scientific Survey Generation*, accettato a
+> [**ICAART 2027**](https://www.insticc.org/node/technicalprogram/ICAART/2027), La Valletta, 23–26 febbraio
+> 2027. Questa pagina parla della versione 3.6, quella dell'articolo. Per ora il collegamento porta al programma
+> della conferenza: la pagina dell'articolo, su SciTePress, arriva con gli atti.
+>
+> **The paper (EN).** Accepted at [**ICAART 2027**](https://www.insticc.org/node/technicalprogram/ICAART/2027),
+> Valletta, Malta, 23–26 February 2027. This page is about version 3.6, the one described in the paper. For now
+> the link goes to the conference program: the page of the paper, on SciTePress, will come with the proceedings.
+>
+> - [Dati e survey dell'articolo, su Zenodo](https://doi.org/10.5281/zenodo.25195645) (data and surveys)
+> - [Il codice com'era nell'articolo](https://github.com/rick0101/llm_university_project/tree/icaart-2027) (code described in the paper)
+> - [PaperHunter 4, la versione nuova](https://github.com/rick0101/llm_university_project) (current version)
+
 PaperHunter è un sistema modulare e agentico che genera autonomamente un survey paper scientifico sulla sicurezza degli LLM. A partire da oltre 1.000 PDF scientifici categorizzati, esegue una pipeline completa: estrazione strutturata (GROBID), arricchimento metadati robusto a cascata (Semantic Scholar + MetadataEnricher), BibTeX garantito per ogni paper, summarization gerarchica RAPTOR con clustering semantico, GraphRAG community-driven, retrieval agentico multi-step con venue ranking (NeurIPS/ACL > arXiv), scrittura multi-agente (LangGraph ReAct) con figure selezionabili dal Writer, FigureResolver per l'inserimento automatico delle figure nel survey finale, **self-evolution con apprendimento dai fallimenti**, **FigureAgent con generazione figure via Gemini Image Generation e vision quality check**, **skill injection con regole persistenti di dominio**, **bridge verso AutoResearchClaw per sperimentazione**, ed export LaTeX — il tutto con citazioni verificabili e tracciamento della provenienza.
 
 > **In short (EN):** PaperHunter is the agentic pipeline I built for my Bachelor's thesis in
@@ -1221,7 +1234,7 @@ Il toggle globale `recency_priority: true/false` in `config.yaml` abilita/disabi
 
 ```bash
 # Clona il repository
-git clone https://github.com/rick0101/llm_university_project.git
+git clone --branch v3.6 https://github.com/rick0101/llm_university_project.git
 cd llm_university_project
 
 # Crea virtual environment

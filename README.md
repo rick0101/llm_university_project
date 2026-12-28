@@ -150,9 +150,8 @@ flowchart TB
 - **Prima si rilegge, poi si giudica.** Ogni sezione si rilegge e si corregge due volte. Poi i giudici
   leggono il survey intero, e si tocca solo ciò che uno trova e un altro conferma; se qualcosa cambia lo
   rileggono, una volta sola.
-- **Due giudici di famiglie diverse.** Il primo è lo stesso modello che corregge le frasi e riempie le
-  tabelle; il secondo non scrive niente, e legge ciò che il primo ha accettato: basta un no. Fra le citazioni
-  vere se ne mette qualcuna sbagliata apposta, e quante ne sono passate lo dice il survey.
+- **Due giudici di famiglie diverse.** Il secondo legge solo ciò che il primo ha accettato: basta un no. Fra
+  le citazioni vere se ne mette qualcuna sbagliata apposta, e quante ne sono passate lo dice il survey.
 - **Ciò che non regge si toglie.** Dopo tre correzioni va via tutta la frase, mai solo la citazione. Chi
   corregge ricuce il capoverso, e i giudici rileggono ciò che è cambiato.
 - **Per ultimo ciò che parla di tutto.** Prima il corpo, poi le sfide aperte e la conclusione, poi
@@ -180,6 +179,32 @@ Tutti passano da OpenRouter. Ogni ruolo ha il suo, che si cambia in `config.yaml
 
 Ai modelli arriva il testo dei PDF. Ogni richiesta chiede a OpenRouter di usare solo fornitori che non
 raccolgono i dati degli utenti (`data_collection: deny`).
+
+#### Perché questi
+
+Chi scrive e chi giudica sono stati scelti a dicembre 2026 dopo prove piccole, su poche sezioni di due survey.
+Chi dava i voti leggeva alla cieca, ma era a sua volta un modello: i numeri spiegano le scelte, non fanno una
+classifica. Per la scelta dei paper, le schede, l'outline, i piani, le correzioni e i vettori un confronto con
+altri modelli manca.
+
+- **DeepSeek V4.1 Flash fa quasi tutto perché di questi è il meno caro.** Un survey intero vuole più di mille
+  richieste, e così lo si può far ragionare a lungo.
+- **Claude Haiku 5.5 scrive il corpo perché si legge meglio.** Dallo stesso piano DeepSeek è un po' più fedele
+  alle fonti (alla prima stesura regge il 68% delle citazioni, contro il 58%), ma la sua prosa è più pesante:
+  9 contro 38 nell'indice di Flesch, dove 100 è facilissimo. Le citazioni imprecise poi di solito le fermano i
+  giudici; la prosa pesante no. Alla cieca i modelli Claude hanno preferito sempre Haiku, gli altri si sono
+  divisi quasi a metà.
+- **Claude Opus 5.6 scrive solo le quattro parti generali**, che molti leggono per prime. Di cinque modelli
+  messi a scrivere la stessa sottosezione in una volta ha preso i voti più alti (gli altri erano Sonnet 5.6, GPT
+  6.2 Sol, GLM 5.4 e DeepSeek), ma di listino costa quaranta volte Haiku. Per il corpo non serve: Haiku,
+  partendo da un piano, ha preso voti pari ai suoi.
+- **Mistral 5 Flash è il secondo giudice perché costa poco e qui non scrive niente.** Un modello tende a
+  [favorire i testi suoi](https://arxiv.org/abs/2404.13076), e il primo giudice, DeepSeek, è anche chi
+  corregge. In due survey interi Mistral ha respinto 352 citazioni che DeepSeek aveva lasciato passare, più di
+  metà di tutte quelle respinte. Haiku, provato come terzo giudice, costava più degli altri due insieme e
+  trovava il 13% dei problemi.
+- **Gemini Embedding 2 fa i vettori** perché chi lo produce [riporta](https://arxiv.org/abs/2605.27295)
+  risultati fra i migliori nelle prove pubbliche. I vettori di 383 paper sono costati meno di un dollaro.
 
 ## Che cosa garantisce, e che cosa no
 
